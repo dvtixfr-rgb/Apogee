@@ -351,11 +351,9 @@ local function clearTag()
  old.added:Disconnect()
  old.removed:Disconnect()
  for obj in pairs(old.props) do restore(old,obj) end
- old.tint:Destroy()
- old.marker:Destroy()
 end
 local function paintTag(jeep,seat)
- local tag={jeep=jeep,seat=seat,props={},paint=Color3.fromRGB(8,9,11)}
+ local tag={jeep=jeep,seat=seat,props={}}
  tagged=tag
  local function set(obj,key,value)
   local props=tag.props[obj] or {}
@@ -365,50 +363,34 @@ local function paintTag(jeep,seat)
   props[key]={original=original,applied=obj[key]}
   tag.props[obj]=props
  end
- local function paint(obj)
-  if obj:IsA("BasePart") then
-   if obj.Material==Enum.Material.Glass or obj.Material==Enum.Material.Neon then return end
-   if obj:IsA("PartOperation") then set(obj,"UsePartColor",true) end
-   set(obj,"Color",tag.paint)
-  elseif obj:IsA("Decal") or obj:IsA("Texture") then
-   set(obj,"Color3",tag.paint)
-  elseif obj:IsA("DataModelMesh") then
-   set(obj,"VertexColor",Vector3.new(.035,.035,.04))
-  elseif obj:IsA("SurfaceAppearance") then
-   set(obj,"Color",tag.paint)
+ -- Use original panel brightness to keep recessed and raised areas distinct.
+ local function finish(part)
+  if part.Transparency>=.45 or part.Material==Enum.Material.Glass
+   or part.Material==Enum.Material.Neon or part:IsA("Seat") or part:IsA("VehicleSeat") then return end
+  local name=part.Name:lower()
+  for _,detail in ipairs({"window","glass","windshield","windscreen","light","lamp","bulb",
+    "tire","tyre","wheel","rim","seat","mirror","signal","reflector","plate","decal"}) do
+   if name:find(detail,1,true) then return end
   end
+  local c=part.Color
+  local bright=math.max(c.R,c.G,c.B)
+  local green=c.G>c.R+.025 and c.G>c.B+.02
+  local panel=name:find("body") or name:find("hood") or name:find("door")
+    or name:find("roof") or name:find("fender") or name:find("panel")
+  if not green and not panel then return end
+  local shade=math.floor(34+bright*56+.5)
+  return Color3.fromRGB(shade-5,shade,shade+7)
+ end
+ local function paint(obj)
+  if not obj:IsA("BasePart") then return end
+  local color=finish(obj)
+  if not color then return end
+  if obj:IsA("PartOperation") then set(obj,"UsePartColor",true) end
+  set(obj,"Color",color)
  end
  for _,obj in ipairs(jeep:GetDescendants()) do paint(obj) end
  tag.added=jeep.DescendantAdded:Connect(paint)
  tag.removed=jeep.DescendantRemoving:Connect(function(obj) restore(tag,obj) end)
- local tint=Instance.new("Highlight")
- tint.Name="LocalJeepTag"
- tint.Adornee=jeep
- tint.DepthMode=Enum.HighlightDepthMode.Occluded
- tint.FillColor=Color3.fromRGB(0,0,0)
- tint.FillTransparency=.26
- tint.OutlineColor=Color3.fromRGB(42,44,48)
- tint.OutlineTransparency=.45
- tint.Parent=jeep
- tag.tint=tint
- local marker=Instance.new("BillboardGui")
- marker.Name="TaggedJeep"
- marker.Adornee=seat
- marker.StudsOffsetWorldSpace=Vector3.new(0,5.5,0)
- marker.MaxDistance=180
- marker.Size=UDim2.fromOffset(90,20)
- marker.AlwaysOnTop=false
- local text=Instance.new("TextLabel")
- text.Size=UDim2.fromScale(1,1)
- text.BackgroundColor3=Color3.fromRGB(13,14,16)
- text.BorderSizePixel=0
- text.TextColor3=Color3.fromRGB(255,210,82)
- text.TextSize=13
- text.Font=Enum.Font.Code
- text.Text="TAGGED"
- text.Parent=marker
- marker.Parent=player:WaitForChild("PlayerGui")
- tag.marker=marker
 end
 local function toggleTag()
  if ride then return say("Finish or cancel the trip first.") end
