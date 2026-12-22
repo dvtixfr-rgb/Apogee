@@ -1,6 +1,6 @@
 -- Meter's Running | one LocalScript in StarterPlayerScripts
 -- A/D: dash. W: thruster. V: hover.
--- C: recall last empty Jeep. Q: start or cancel NASA. R: emergency landing. F: extra aerial trick.
+-- B: valet to cursor. C: recall last empty Jeep. Q: start or cancel NASA. R: emergency landing. F: extra aerial trick.
 local Players = game:GetService("Players")
 local Input = game:GetService("UserInputService")
 local Run = game:GetService("RunService")
@@ -242,6 +242,12 @@ local function say(line,duration)
  task.delay(duration or 2,function() if token==stamp then status.Visible=false end end)
 end
 local ride
+local badge=label(14,-16,66,238,29)
+badge.BackgroundColor3=Color3.fromRGB(24,25,29)
+badge.TextColor3=Color3.fromRGB(255,220,135)
+local remembered,rememberedJeep
+local reconnect,interrupted,feedback
+local refresh=0
 local ready=0
 local function stop(message,arrived)
  local s=ride
@@ -252,6 +258,12 @@ local function stop(message,arrived)
   s.align:Destroy()
   s.att:Destroy()
   ready=os.clock()+.45
+  if s.recall then
+   refresh=0
+   if arrived then feedback="PARKED"
+   elseif s.noResponse then feedback="NO RESPONSE"
+   else feedback=nil end
+  end
   if arrived and s.recall then say("Jeep parked.",2)
   elseif arrived then
    local msg=s.emergency and "Emergency touchdown." or "Your luggage is still in orbit."
@@ -292,8 +304,7 @@ local function engage(s)
  s.align=align
  ride=s
 end
--- Only recall the same Jeep this character drove. Never transfer ownership.
-local remembered
+-- Keep the exact seat and model for this session, never substitute another Jeep.
 local function occupied(jeep)
  for _,seat in ipairs(jeep:GetDescendants()) do
   if seat:IsA("Seat") or seat:IsA("VehicleSeat") then
@@ -302,45 +313,58 @@ local function occupied(jeep)
  end
  return false
 end
-local function parking(s,person)
+local function available()
+ local jeep,seat=rememberedJeep,remembered
+ if not jeep or not seat or not jeep:IsDescendantOf(workspace)
+  or not seat:IsDescendantOf(jeep) or jeep.Name~="Jeep" then return nil,"UNAVAILABLE" end
+ if occupied(jeep) then return nil,"OCCUPIED" end
+ local root=seat.AssemblyRootPart
+ if not root or root.Anchored or not root:IsDescendantOf(jeep) then return nil,"UNAVAILABLE" end
+ return root
+end
+local function parkAt(s,person,hit)
+ if not hit or hit.Normal.Y<.8 then return false end
+ local site=siteAt(hit,s)
+ if not site or site.wall then return false end
  local p=s.root.Position
- local near=unit(flat(p-person),s.forward)
- local side=near:Cross(Y)
- for _,dir in ipairs({near,unit(near+side,near),unit(near-side,near),side,-side}) do
-  local hit=workspace:Raycast(person+dir*13+Y*6,-Y*28,s.params)
-  if hit and hit.Normal.Y>.8 then
-   local site=siteAt(hit,s)
-   if site and not site.wall then
-    for _,height in ipairs({0,12,35,72,135}) do
-     local l=flight(p,site,s.forward,height,0,false)
-     l.time=math.max(l.time,1.25,(p-site.pos).Magnitude/78)
-     if clear(l,s.params) then
-      s.center=person
-      s.checkpoint=p
-      s.elapsed=0
-      setRoute(s,l)
-      return true
-     end
-    end
-   end
+ for _,height in ipairs({0,12,35,72,135}) do
+  local l=flight(p,site,s.forward,height,0,false)
+  l.time=math.max(l.time,1.25,(p-site.pos).Magnitude/78)
+  if clear(l,s.params) then
+   s.center=person
+   s.checkpoint=p
+   s.elapsed=0
+   setRoute(s,l)
+   return true
   end
  end
  return false
 end
-local function summon()
+local function parking(s,person)
+ local p=s.root.Position
+ if s.valet then
+  local hit=workspace:Raycast(s.valet+Y*3,-Y*6,s.params)
+  return hit and (hit.Position-s.valet).Magnitude<2 and parkAt(s,person,hit)
+ end
+ local near=unit(flat(p-person),s.forward)
+ local side=near:Cross(Y)
+ for _,dir in ipairs({near,unit(near+side,near),unit(near-side,near),side,-side}) do
+  local hit=workspace:Raycast(person+dir*13+Y*6,-Y*28,s.params)
+  if parkAt(s,person,hit) then return true end
+ end
+ return false
+end
+local function summon(valet)
  local ch=player.Character
  local hum=ch and ch:FindFirstChildOfClass("Humanoid")
  local person=ch and ch:FindFirstChild("HumanoidRootPart")
  if not hum or not person or hum.Health<=0 then return end
  if hum.SeatPart then return say("Step out first. Q for NASA.") end
- local seat=remembered
- local jeep=seat and seat:FindFirstAncestor("Jeep")
- if not jeep or not jeep:IsDescendantOf(workspace) then return say("No previous Jeep available.") end
- local root=seat.AssemblyRootPart
- if not root or root.Anchored or not root:IsDescendantOf(jeep) then return say("Jeep unavailable.") end
- if occupied(jeep) then return say("Jeep occupied.") end
+ local seat,jeep=remembered,rememberedJeep
+ local root,reason=available()
+ if not root then return say(reason=="OCCUPIED" and "Jeep occupied." or "Previous Jeep unavailable.") end
  local range=(person.Position-root.Position).Magnitude
- if range<16 then return say("Already parked nearby.") end
+ if not valet and range<16 then return say("Already parked nearby.") end
  if range>MAX_RANGE then return say("Jeep out of range.") end
  local params=RaycastParams.new()
  params.FilterType=Enum.RaycastFilterType.Exclude
@@ -349,22 +373,36 @@ local function summon()
  local s={root=root,seat=seat,jeep=jeep,params=params,height=RIDE_HEIGHT,
   forward=unit(flat(seat.CFrame.LookVector),-Vector3.zAxis),recall=true,person=person,
   hum=hum,retries=0,dodges=0,dir=1,offset=seat.CFrame.Rotation:ToObjectSpace(root.CFrame.Rotation)}
+ if valet then
+  local hit=target(params)
+  if not hit or hit.Normal.Y<.8 then return say("Aim at a flat parking spot.") end
+  if (hit.Position-root.Position).Magnitude>MAX_RANGE then return say("Parking spot out of range.") end
+  if (hit.Position+Y*s.height-root.Position).Magnitude<5 then return say("Already there.") end
+  if (hit.Position-person.Position).Magnitude<10 then return say("Pick a spot a little farther away.") end
+  s.valet=hit.Position
+ end
  if not parking(s,person.Position) then return say("No clear parking spot nearby.") end
  engage(s)
- say("Jeep inbound  |  C to cancel",1.6)
+ feedback=nil
+ refresh=0
+ say(valet and "Valet  |  B to cancel" or "Jeep inbound  |  C to cancel",1.6)
 end
 local function recallCheck(s,dt)
  local root=s.root
  if not s.person.Parent or s.hum.Health<=0 or s.hum.SeatPart or not s.seat:IsDescendantOf(s.jeep)
   or not s.jeep:IsDescendantOf(workspace) or occupied(s.jeep) then
-  stop("Recall cancelled.") return false
+  if not s.valet and (not s.person.Parent or s.hum.Health<=0) then interrupted=true end
+  stop(s.valet and "Valet cancelled." or "Recall cancelled.") return false
  end
  if root.Anchored or s.seat.AssemblyRootPart~=root or not root:IsDescendantOf(s.jeep) then
   stop("Vehicle connection lost.") return false
  end
  local p=s.person.Position
- if (p-root.Position).Magnitude<7 then stop("Recall stopped nearby.") return false end
- if (p-s.center).Magnitude>5 then
+ if s.valet then
+  local distance=(p-root.Position).Magnitude
+  if distance<7 and distance<(p-s.checkpoint).Magnitude-.25 then stop("Valet stopped nearby.") return false end
+ elseif (p-root.Position).Magnitude<7 then stop("Recall stopped nearby.") return false end
+ if not s.valet and (p-s.center).Magnitude>5 then
   s.dodges=s.dodges+1
   if s.dodges>4 or not parking(s,p) then stop("Stop moving and call again.") end
   return false
@@ -373,8 +411,10 @@ local function recallCheck(s,dt)
  -- A stationary car with a moving target is a failed response, not proof of ownership.
  if s.elapsed>.55 then
   local moved=(root.Position-s.checkpoint).Magnitude
+  if moved>=.65 then s.responding=true end
   if moved<.65 and (s.l.b-root.Position).Magnitude>4 then
-   if s.retries>=2 then stop("Vehicle connection lost.") return false end
+   s.responding=false
+   if s.retries>=2 then s.noResponse=true stop("Jeep did not respond.") return false end
    s.retries=s.retries+1
    if not parking(s,p) then stop("No clear route.") return false end
    s.align.CFrame=s.initial
@@ -651,15 +691,67 @@ local function manualStep(m,dt)
 end
 local function remember(seat,jeep)
  if seat and (seat:IsA("VehicleSeat") or not jeep:FindFirstChildWhichIsA("VehicleSeat",true)) then
-  remembered=seat
+  if seat~=remembered then feedback=nil refresh=0 end
+  remembered,rememberedJeep=seat,jeep
+  reconnect=nil
+  interrupted=false
  end
+end
+local function updateLink(dt)
+ refresh=refresh-dt
+ if refresh>0 then return end
+ refresh=.25
+ local ch=player.Character
+ local person=ch and ch:FindFirstChild("HumanoidRootPart")
+ local hum=ch and ch:FindFirstChildOfClass("Humanoid")
+ if not remembered or not person or not hum or hum.Health<=0 then
+  badge.Visible=false
+  return
+ end
+ if hum.SeatPart then
+  reconnect=nil
+  badge.Visible=false
+  return
+ end
+ local root,reason=available()
+ local note=reason
+ if reconnect then
+  if reason=="OCCUPIED" then
+   reconnect=nil
+  elseif root then
+   local resume=reconnect.resume
+   reconnect=nil
+   feedback=nil
+   if resume and not ride then summon(false) end
+  elseif os.clock()>=reconnect.untilTime then
+   reconnect=nil
+  else
+   note="RECONNECTING"
+  end
+ end
+ if root then
+  local distance=(person.Position-root.Position).Magnitude
+  if ride and ride.recall then
+   local mode=ride.valet and "VALET" or "RECALL"
+   if ride.responding then note=mode.." / MOVING"
+   elseif ride.retries>0 then note=mode.." / RETRY "..ride.retries
+   else note=mode.." / WAITING" end
+  elseif distance>MAX_RANGE then note="OUT OF RANGE"
+  elseif root.AssemblyLinearVelocity.Magnitude>4 then note="MOVING" feedback=nil
+  else note=feedback or "IDLE" end
+  note=string.format("%s  %d st",note,math.floor(distance+.5))
+ end
+ badge.Text="JEEP  "..note
+ badge.Visible=true
 end
 Input.InputBegan:Connect(function(input,processed)
  if processed or Input:GetFocusedTextBox() then return end
  local key=input.KeyCode
- if key==K.C then
-  if ride and ride.recall then stop("Recall cancelled.")
-  elseif not ride then summon() end
+ if key==K.C or key==K.B then
+  reconnect=nil
+  interrupted=false
+  if ride and ride.recall then stop(ride.valet and "Valet cancelled." or "Recall cancelled.")
+  elseif not ride then summon(key==K.B) end
   return
  end
  if ride then
@@ -693,6 +785,7 @@ Input.InputEnded:Connect(function(input)
  if input.UserInputType==Enum.UserInputType.MouseButton1 then manual.steering=false end
 end)
 Run.PreSimulation:Connect(function(dt)
+ updateLink(dt)
  if ride then step(dt) return end
  local seat,root,jeep,ch=vehicle()
  if seat and seat~=remembered then remember(seat,jeep) end
@@ -703,5 +796,17 @@ Run.PreSimulation:Connect(function(dt)
 end)
 local function reset() clearManual() stop() end
 Input.WindowFocusReleased:Connect(reset)
-player.CharacterRemoving:Connect(function() remembered=nil reset() end)
+player.CharacterRemoving:Connect(function()
+ if ride and ride.recall and not ride.valet then interrupted=true end
+ reconnect=nil
+ badge.Visible=false
+ reset()
+end)
+player.CharacterAdded:Connect(function()
+ if remembered then
+  reconnect={untilTime=os.clock()+6,resume=interrupted}
+  refresh=0
+ end
+ interrupted=false
+end)
 if typeof(script)=='Instance' then script.Destroying:Connect(function() reset() gui:Destroy() end) end
