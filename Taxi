@@ -1,5 +1,5 @@
 -- Meter's Running | one LocalScript in StarterPlayerScripts
--- C tap/charge/cancel, R land, F trick, V hurry. No character bindings.
+-- C: start or cancel. R: emergency landing. F: extra aerial trick.
 local Players = game:GetService("Players")
 local Input = game:GetService("UserInputService")
 local Run = game:GetService("RunService")
@@ -12,133 +12,82 @@ local function flat(v) return Vector3.new(v.X,0,v.Z) end
 local function unit(v,fallback) return v.Magnitude > .001 and v.Unit or fallback end
 local function ease(t) t=clamp(t,0,1) return t*t*(3-2*t) end
 local function sign() return rng:NextInteger(0,1)==0 and -1 or 1 end
-local function chance(n) return rng:NextNumber()<n/100 end
 local MAX_RANGE, RIDE_HEIGHT = 1500, 3.5
 local BOX = Vector3.new(9,5,11) -- tune for chassis width, height, length
-local CHARGE_TIME = 1.6
-local LEGENDARY = 20
--- name, cruise speed, preferred jump, sideways offset, primary trick
-local drivers = {
- {"Professional",105,0,0,"none"},
- {"Showoff",175,90,20,"triple"},
- {"Late for Work",320,30,0,"flip"},
- {"Confused",125,45,70,"reverse"},
- {"NASA",245,320,0,"space"},
- {"Cinematic",150,110,65,"corkscrew"},
- {"The Accountant",145,0,0,"none"},
- {"The Helicopter",145,85,0,"hover"},
- {"The Missile",330,42,0,"missile"},
- {"The Acrobat",175,100,35,"combo"},
- {"The Student Driver",85,12,25,"student"},
- {"The Final Boss",235,145,60,"boss"}
-}
-local events = {
- {"Missed Exit",10},{"Engine Failure",8},{"Shortcut",8},
- {"Second Thoughts",5},{"Orbit",3},{"Divine Intervention",1}
-}
-local jokes = {
- "Unfortunately, nothing happened.", "Did you see that?", "GET OUT.",
- "Wait. This is the wrong address.", "Your luggage is still in orbit.",
- "Nobody was recording.", "Mileage rounded up.", "Helipad fee included.",
- "Target acquired. Passenger optional.", "No stunt doubles were paid.",
- "Does this count toward my driving hours?", "Phase two starts tomorrow."
-}
-local last = 0
+local drivers={"NASA","Drift King","Veteran"}
+local jokes={"Your luggage is still in orbit.","Tires are a subscription.","I used to drive the school bus."}
+local last=0
 local function draw()
  local id
- local rare=chance(LEGENDARY)
- repeat
-  id=rare and rng:NextInteger(7,12) or rng:NextInteger(1,6)
- until id~=last
- local rolled={}
- for _,e in ipairs(events) do rolled[e[1]]=chance(e[2]) end
- return id,rolled
+ repeat id=rng:NextInteger(1,3) until id~=last
+ return id
 end
 
--- A route is a list of timed legs. The same sampler drives the vehicle and the clearance checks.
+-- The clearance pass and the physics controller use identical 3D curves.
 local function sample(l,t)
  local u=ease(t)
+ local a=2*pi*u
+ local p=l.a:Lerp(l.b,u)
  local h=sin(pi*t)^2
- if l.kind=="orbit" then
-  local a=6*pi*u
-  return l.a + (l.side*(cos(a)-1)+l.f*sin(a))*l.bend
- elseif l.kind=="hover" then
-  local climb=ease(t/.25)-ease((t-.75)/.25)
-  return l.a:Lerp(l.b,ease((t-.22)/.56))+Y*l.h*climb
- elseif l.kind=="student" then
-  u=u-sin(6*pi*u)/(6*pi)*.94
- elseif l.kind=="pause" then
-  return l.a
+ if l.kind=="loop" then
+  return l.a+(l.f*sin(a)+Y*(1-cos(a)))*l.h
+ elseif l.kind=="helix" then
+  return p+(l.side*(sin(2*a)*l.dir)+Y*(1-cos(2*a)))*l.h
+ elseif l.kind=="dive" then
+  local r=l.h*sin(pi*u)
+  return p+(l.f*cos(1.5*a)+l.side*(l.dir*sin(1.5*a)))*r
+ elseif l.kind=="slalom" then
+  return p+l.side*(sin(2*pi*t)*h*l.bend)+Y*h*l.h
+ elseif l.kind=="launch" or l.kind=="rocket" then
+  return l.a+flat(l.b-l.a)*ease((t-.22)/.78)+Y*(l.b.Y-l.a.Y)*ease(t/.86)
+ elseif l.kind=="pullout" then
+  return l.a+flat(l.b-l.a)*u+Y*(l.b.Y-l.a.Y)*ease(t/.67)
  end
- local sway=l.bend*h
- if l.kind=="reverse" or l.kind=="student" then
-  sway=sway+sin(4*pi*t)*h*math.min(18,math.abs(l.bend))
- end
- return l.a:Lerp(l.b,u)+Y*l.h*h+l.side*sway
+ return p+Y*h*l.h+l.side*l.bend*h
 end
 
-local function plan(a,b,id,ev,charge,variant,forward)
- local d=drivers[id]
- local span=flat(b-a).Magnitude
+local function plan(a,b,id,v,forward)
  local f=unit(flat(b-a),forward)
  local side=f:Cross(Y)
- local speed=d[2]*(1+.22*charge)
- local h=d[3]*(1+.65*charge)
- local bend=d[4]*variant.dir
- if ev["Divine Intervention"] then h=480 end
- if ev.Shortcut then bend=variant.dir*math.max(125,span*.42) end
- if variant.height then h=variant.height end
- if variant.bend then bend=variant.bend end
+ local dir=v.dir
+ local k=v.scale or 1
+ local dist=flat(b-a).Magnitude
+ local top=math.max(a.Y,b.Y)
  local legs={}
- local pos=a
- local function add(goal,height,curve,kind,minTime)
-  local len=(goal-pos).Magnitude+math.abs(curve)*1.6+height*1.6
-  local dur=math.max(minTime or .65,len/speed,math.sqrt(height/75),math.sqrt(len/170))
-  if kind=="orbit" then dur=math.max(4,6*pi*math.abs(curve)/speed) end
-  if kind=="pause" then dur=.85 end
-  local dir=unit(flat(goal-pos),f)
-  table.insert(legs,{a=pos,b=goal,h=height,bend=curve,kind=kind,
-    time=dur,f=dir,side=dir:Cross(Y),dir=variant.dir})
-  pos=goal
+ local p=a
+ local function add(kind,q,time,h,bend,axis)
+  local d=axis or unit(flat(q-p),f)
+  local length=(q-p).Magnitude
+  local duration=math.max(time,length/190,math.sqrt(length/160))
+  table.insert(legs,{a=p,b=q,kind=kind,f=d,side=d:Cross(Y),h=h or 0,
+   bend=bend or 0,dir=dir,time=duration})
+  p=q
  end
- if variant.simple then
-  add(b,h,bend,h>20 and "flip" or "none",h>20 and 1.35 or .7)
-  return legs
+ if v.simple then
+  add("direct",b,math.max(.85,math.sqrt((v.height or 0)/60),math.abs(v.bend or 0)/80),v.height,v.bend)
+ elseif id==1 then
+  local apex=a:Lerp(b,.42)
+  add("rocket",flat(apex)+Y*(top+415*k),3.1)
+  add("reentry",b,3.2,0,dir*38*k)
+ elseif id==2 then
+  local width=math.min(78,dist*.39)*k*dir
+  add("slalom",b,math.max(1.6,math.abs(width)/34),v.height or 0,width)
+ else
+  -- Launch, a giant loop, a perpendicular loop, two barrel tunnels,
+  -- a low skim, a second launch, a descending spiral and a late flare.
+  local function at(u,y,x)
+   return flat(a:Lerp(b,u))+Y*(top+y*k)+side*(dir*x*k)
+  end
+  local entry=at(.19,112,18)
+  add("launch",entry,1.9)
+  add("loop",entry,2.35,82*k,0,f)
+  add("loop",entry,1.95,54*k,0,side*dir)
+  add("helix",at(.62,70,-32),3.05,31*k,0,f)
+  add("skim",at(.71,13,24),1.1,0,22*k*dir)
+  add("slingshot",at(.92,265,-18),2.05,0,-65*k*dir)
+  add("dive",b-f*(math.min(60,dist*.3)*k)+Y*(34*k),2.5,58*k)
+  add("pullout",b,1.12)
  end
- local goal=b
- if ev["Missed Exit"] then goal=b+f*32 end
- if ev.Orbit then goal=goal+Y*42+side*28 end
- if ev["Second Thoughts"] then
-  local mid=a:Lerp(goal,.4)+Y*22
-  add(mid,18,0,"none",1)
-  add(mid,0,0,"pause")
-  add(mid-f*18,6,0,"reverse",.85)
- end
- local kind=d[5]
- local n=1
- if kind=="boss" then n=5
- elseif kind=="combo" then n=3
- elseif span>260 and (kind=="triple" or kind=="corkscrew" or charge>.6) then n=3 end
- local start=pos
- local combo={"flip","roll","spin"}
- local boss={"hover","reverse","triple","corkscrew","missile"}
- for i=1,n do
-  local k=kind
-  if kind=="boss" then k=boss[i] elseif kind=="combo" then k=combo[i] end
-  local peak=h
-  if i>1 and n>1 then peak=math.max(32,h*.55) end
-  local minTime=({triple=2.8,space=3.6,corkscrew=2.5,student=3,hover=2.6,
-    reverse=2,flip=1.4,roll=1.5,spin=1.5})[k] or .75
-  if ev["Engine Failure"] and i==1 then minTime=math.max(2.4,minTime) peak=math.max(55,peak) end
-  add(start:Lerp(goal,i/n),peak,bend*(i%2==1 and 1 or -1)/n,k,minTime)
-  legs[#legs].failure=ev["Engine Failure"] and i==1
-  legs[#legs].wall=variant.wall
- end
- if ev.Orbit then
-  add(pos,0,28,"orbit",4)
-  add(goal-Y*42-side*28,4,0,"none",1.1)
- end
- if ev["Missed Exit"] then add(b,0,0,"back",1.25) end
  return legs
 end
 
@@ -151,7 +100,7 @@ end
 local function clear(legs,params)
  for _,l in ipairs(legs) do
   local p=l.a
-  local count=l.kind=="orbit" and 96 or math.max(20,math.ceil(((l.b-l.a).Magnitude+2*l.h+3*math.abs(l.bend))/10))
+  local count=(l.kind=="loop" or l.kind=="helix" or l.kind=="dive") and 112 or math.max(20,math.ceil(((l.b-l.a).Magnitude+2*l.h+3*math.abs(l.bend))/10))
   for j=1,count do
    local q=sample(l,j/count)
    if cast(p,q,params) then return false end
@@ -161,23 +110,37 @@ local function clear(legs,params)
  return true
 end
 local function search(s,a,b,emergency)
- local side=sign()
+ local dir=sign()
  local function try(v)
-  local legs=plan(a,b,s.id,s.ev,s.charge,v,s.forward)
+  local legs=plan(a,b,s.id,v,s.forward)
   if clear(legs,s.params) then return legs end
  end
  if not emergency then
-  local route=try({dir=side}) or try({dir=-side})
-  if route then return route end
-  -- Look for a corridor through or around a blockage before going higher.
-  for _,x in ipairs({20,-20,50,-50,110,-110,215,-215}) do
-   route=try({dir=side,bend=x,height=math.max(20,drivers[s.id][3])})
-   if route then return route end
+  for _,k in ipairs({1,.68,.4}) do
+   for _,d in ipairs({dir,-dir}) do
+    local legs=try({dir=d,scale=k})
+    if legs then return legs end
+   end
+  end
+  -- If the full course is too wide, keep a compact loop over the launch site.
+  if s.id==3 then
+   for _,height in ipairs({95,220,390}) do
+    local peak=a+Y*height
+    local f=unit(flat(b-a),s.forward)
+    local legs=plan(a,peak,3,{dir=dir,simple=true},f)
+    legs[1].kind="launch"
+    legs[1].time=math.max(legs[1].time,2)
+    legs[2]={a=peak,b=peak,kind="loop",f=f,side=f:Cross(Y),dir=dir,time=1.95,h=38,bend=0}
+    legs[3]=plan(peak,b,3,{dir=dir,simple=true},f)[1]
+    legs[3].kind="reentry"
+    legs[3].time=math.max(legs[3].time,2.6)
+    if clear(legs,s.params) then return legs end
+   end
   end
  end
  for _,h in ipairs(emergency and {0,8,20} or {0,30,80,160,280,480}) do
-  local route=try({dir=side,height=h,bend=0,simple=true})
-  if route then return route,true end
+  local route=try({dir=dir,height=h,bend=0,simple=true})
+  if route then return route end
  end
 end
 
@@ -222,12 +185,11 @@ local function say(line,duration)
  status.Visible=true
  task.delay(duration or 2,function() if token==stamp then status.Visible=false end end)
 end
-local ride,holding
+local ride
 local ready=0
 local function stop(message,arrived)
  local s=ride
  ride=nil
- holding=nil
  stamp=stamp+1
  status.Visible=false
  if s then
@@ -249,7 +211,7 @@ local function target(params)
  end
  if hit and hit.Normal.Y>=.6 then return hit.Position+Y*RIDE_HEIGHT end
 end
-local function begin(charge)
+local function begin()
  local seat,root,jeep,ch=vehicle()
  if not seat then return end
  local params=RaycastParams.new()
@@ -262,11 +224,11 @@ local function begin(charge)
  local dist=(goal-pos).Magnitude
  if dist>MAX_RANGE then return say("Outside the service area.") end
  if dist<5 then return say("You're already there.") end
- local id,ev=draw()
- local s={root=root,seat=seat,jeep=jeep,id=id,ev=ev,params=params,charge=charge,
+ local id=draw()
+ local s={root=root,seat=seat,jeep=jeep,id=id,params=params,
   forward=unit(flat(seat.CFrame.LookVector),-Vector3.zAxis),goal=goal,
   dodges=0,
-  index=1,t=0,rate=1,scan=0,bank=0,lean=chance(22),leanDir=sign(),
+  index=1,t=0,scan=0,bank=0,
   initial=root.CFrame.Rotation,offset=seat.CFrame.Rotation:ToObjectSpace(root.CFrame.Rotation)}
  s.legs=search(s,pos,goal,false)
  if not s.legs then return say("Even I have limits.") end
@@ -285,7 +247,7 @@ local function begin(charge)
  align.Parent=root
  s.align=align
  ride=s
- say("METER ON    C / cancel",1.4)
+ say(drivers[id].."    |    C / cancel",1.4)
 end
 
 local function land(s)
@@ -297,8 +259,8 @@ local function land(s)
    local legs=search(s,p,goal,true)
    if legs then
     s.legs,s.goal,s.index,s.t=legs,goal,1,0
-    s.extra,s.hurry,s.emergency,s.lean=nil,false,true,false
-    s.rate,s.settle,s.bank=1,nil,0
+    s.extra,s.emergency,s.wall=nil,true,0
+    s.settle,s.bank=nil,0
     s.initial=s.root.CFrame.Rotation
     say("Emergency stop requested.")
     return
@@ -311,20 +273,20 @@ local function trick(s)
  if s.extra or s.emergency then return end
  local l=s.legs[s.index]
  if workspace:Raycast(s.root.Position,-Y*13,s.params)
-  or (1-s.t)*l.time/s.rate<1.05 then return say("Need more airtime.") end
+  or (1-s.t)*l.time<1.05 then return say("Need more airtime.") end
  s.extra={axis=rng:NextInteger(1,3),dir=sign(),time=0}
 end
 
 -- Recheck the upcoming corridor. Probe each side for a near-vertical wall.
 local function scan(s,l,p)
- local ahead=sample(l,math.min(1,s.t+.19*s.rate/l.time))
+ local ahead=sample(l,math.min(1,s.t+.19/l.time))
  if cast(p,ahead,s.params) and (ahead-p).Magnitude>3 then
   if s.emergency then return stop("Landing obstructed. Manual control.") end
   if s.dodges>=4 then return stop("Road closed. Meter stopped.") end
   local legs=search(s,p,s.goal,true)
   if not legs then
    for _,bend in ipairs({28,-28,75,-75,150,-150,0}) do
-    local alt=plan(p,s.goal,s.id,{},0,{dir=1,height=65,bend=bend,simple=true},s.forward)
+    local alt=plan(p,s.goal,s.id,{dir=1,height=65,bend=bend,simple=true},s.forward)
     if clear(alt,s.params) then legs=alt break end
    end
   end
@@ -337,7 +299,7 @@ local function scan(s,l,p)
   return
  end
  s.wall=0
- if s.emergency or s.id==1 or s.id==7 or s.t<.15 or s.t>.77 then return end
+ if s.emergency or s.id~=2 or s.t<.15 or s.t>.77 then return end
  local right=unit(flat(ahead-p),l.f):Cross(Y)
  for _,side in ipairs({1,-1}) do
   local hit=workspace:Raycast(p,right*side*10,s.params)
@@ -351,48 +313,56 @@ end
 
 local function steer(s,l,t,velocity,dt)
  local k=l.kind
- local dir=unit(flat(velocity),l.f)
- if k=="reverse" or k=="back" then dir=-dir end
- if k=="pause" then dir=CFrame.fromAxisAngle(Y,pi*ease(t)):VectorToWorldSpace(dir) end
- local phase=ease((t-.12)/.68)
- local turn=2*pi*phase*l.dir
+ local d=l.dir
+ local a=2*pi*ease(t)
+ local spin=2*pi*ease((t-.08)/.78)
  local pitch,yaw,roll=0,0,0
- local air=l.h>18 or k=="orbit"
- if air then
-  if k=="triple" then pitch=-3*turn yaw=turn
-  elseif k=="space" then pitch=-2*turn+sin(2*pi*t)*1.1 yaw=2*turn
-  elseif k=="flip" then pitch=-turn
-  elseif k=="roll" then roll=turn
-  elseif k=="spin" then yaw=turn
-  elseif k=="corkscrew" then pitch=turn roll=-turn
-  elseif k=="missile" then pitch=math.atan2(velocity.Y,flat(velocity).Magnitude)*sin(pi*t)
-  elseif k=="reverse" then yaw=turn
-  elseif k=="orbit" then roll=.65*sin(pi*t) end
-  if s.hurry and l.boostAt and not s.emergency then
-   roll=roll+2*pi*ease((t-l.boostAt)/(.91-l.boostAt))
-  end
+ local dir=l.f
+ if k=="launch" then
+  pitch=3*spin
+  yaw=d*spin
+ elseif k=="loop" then
+  pitch=a
+  if s.index==3 then roll=d*a end
+ elseif k=="helix" then
+  roll=-2*d*a
+  pitch=.32*sin(2*a)
+ elseif k=="skim" then
+  yaw=d*1.68*sin(pi*t)
+  roll=-d*.95*sin(pi*t)
+ elseif k=="slingshot" then
+  pitch=-2*spin
+  roll=d*2*spin
+ elseif k=="dive" then
+  pitch=-1.36*sin(pi*t)
+  yaw=d*2*a
+  roll=-d*spin
+ elseif k=="pullout" then
+  pitch=-.7*sin(2*pi*t)
+  yaw=d*2*spin
+  roll=.45*d*sin(pi*t)
+ elseif k=="rocket" then
+  pitch=1.48*sin(pi*t)
+  roll=2*d*a
+ elseif k=="reentry" then
+  pitch=-2*spin
+  yaw=d*spin
+ elseif k=="slalom" then
+  local slip=sin(2*pi*t)*d
+  dir=unit(flat(velocity),l.f)
+  yaw=-slip*1.25+d*2*pi*ease((t-.58)/.38)
+  roll=.3*slip
  end
- if k=="student" then yaw=yaw+.36*sin(8*pi*t)*sin(pi*t) end
- if l.failure then roll=roll+sin(35*t)*1.1*sin(pi*clamp((t-.34)/.33,0,1)) end
- -- Side slip and countersteer in bends
- local drift=clamp(l.bend/65,-1,1)*sin(2*pi*t)
- yaw=yaw-.48*drift
- roll=roll+.4*drift
  if s.extra then
   local x=s.extra
   x.time=x.time+dt
-  local a=x.dir*2*pi*ease(x.time/.84)
-  if x.axis==1 then pitch=pitch+a elseif x.axis==2 then roll=roll+a else yaw=yaw+a end
+  local angle=x.dir*2*pi*ease(x.time/.84)
+  if x.axis==1 then pitch=pitch+angle elseif x.axis==2 then roll=roll+angle else yaw=yaw+angle end
   if x.time>=.84 then s.extra=nil end
  end
  s.bank=s.bank+((s.wall or 0)*1.24-s.bank)*math.min(1,dt*10)
- roll=roll+s.bank
- if s.lean and s.index==#s.legs then
-  roll=roll+s.leanDir*.53*sin(pi*clamp((t-.84)/.16,0,1))
- end
- local goal=CFrame.lookAt(ZERO,dir)*CFrame.Angles(0,yaw,0)*CFrame.Angles(pitch,0,roll)*s.offset
- if s.index==1 then goal=s.initial:Lerp(goal,ease(t/.12)) end
- s.align.CFrame=goal
+ local goal=CFrame.lookAt(ZERO,dir)*CFrame.Angles(0,yaw,0)*CFrame.Angles(pitch,0,roll+s.bank)*s.offset
+ s.align.CFrame=s.initial:Lerp(goal,ease(t/.1))
 end
 
 local function step(dt)
@@ -403,14 +373,11 @@ local function step(dt)
  local pos=root.Position
  local vel=root.AssemblyLinearVelocity
  local l=s.legs[s.index]
- if s.hurry and not l.boostAt and s.t<.5 and (1-s.t)*l.time>1.7 then l.boostAt=s.t end
- local rate=s.hurry and 1.45 or 1
- s.rate=s.rate+(rate-s.rate)*math.min(1,dt*4)
- s.t=math.min(1,s.t+dt*s.rate/l.time)
+ s.t=math.min(1,s.t+dt/l.time)
  local t=s.t
  local q=sample(l,t)
  local u=math.min(1,t+.003)
- local v=u>t and (sample(l,u)-q)*(s.rate/((u-t)*l.time)) or ZERO
+ local v=u>t and (sample(l,u)-q)*(1/((u-t)*l.time)) or ZERO
  -- Retain the incoming heading as the velocity approaches zero.
  if flat(v).Magnitude>.25 then l.heading=flat(v).Unit end
  s.scan=s.scan-dt
@@ -423,18 +390,17 @@ local function step(dt)
  local err=q-pos
  if err.Magnitude>100 then return stop("Unexpected architecture.") end
  steer(s,l,t,flat(v).Magnitude>.25 and v or (l.heading or l.f),dt)
- -- Briefly cut thrust, then use position feedback to recover.
- local cut=l.failure and t>.4 and t<.60 and (t-.4)*l.time/s.rate<.32
- if not cut then
-  local accel=(v+err*9-vel)*16
-  if l.h>0 or l.kind=="orbit" or l.kind=="pause" or s.emergency then accel=accel+Y*workspace.Gravity end
-  local limit=(s.id==3 or s.hurry) and 2300 or 1800
-  if accel.Magnitude>limit then accel=accel.Unit*limit end
-  root:ApplyImpulse(accel*root.AssemblyMass*math.min(dt,.05))
+ local accel=(v+err*9-vel)*16
+ if l.kind~="slalom" and (l.kind~="direct" or l.h>0 or s.emergency) then
+  accel=accel+Y*workspace.Gravity
  end
+ local limit=s.id==3 and 2400 or 1800
+ if accel.Magnitude>limit then accel=accel.Unit*limit end
+ root:ApplyImpulse(accel*root.AssemblyMass*math.min(dt,.05))
  if t>=1 then
   s.settle=(s.settle or 0)+dt
   if s.index<#s.legs and err.Magnitude<9 then
+   s.initial=root.CFrame.Rotation
    s.index=s.index+1
    s.t,s.settle,s.wall=0,0,0
   elseif s.index==#s.legs and err.Magnitude<6 and vel.Magnitude<13
@@ -450,29 +416,13 @@ Input.InputBegan:Connect(function(input,processed)
  local key=input.KeyCode
  if key==K.C then
   if ride then stop("Fine. Walk.")
-  elseif vehicle() and os.clock()>=ready and not holding then holding=os.clock() end
+  elseif os.clock()>=ready then begin() end
  elseif ride then
   if key==K.R then land(ride)
-  elseif key==K.F then trick(ride)
-  elseif key==K.V and not ride.emergency then
-   ride.hurry=true
-   say("You said hurry. Witnesses heard.")
-  end
+  elseif key==K.F then trick(ride) end
  end
-end)
-Input.InputEnded:Connect(function(input)
- if input.KeyCode~=K.C or not holding then return end
- local charge=clamp((os.clock()-holding-.18)/CHARGE_TIME,0,1)
- holding=nil
- status.Visible=false
- if not Input:GetFocusedTextBox() then begin(charge) end
 end)
 Run.PreSimulation:Connect(function(dt)
- if holding and os.clock()-holding>.18 then
-  stamp=stamp+1
-  status.Visible=true
-  status.Text=string.format("CHAOS   %03d%%",100*clamp((os.clock()-holding-.18)/CHARGE_TIME,0,1))
- end
  if ride then step(dt) end
 end)
 local function reset() stop() end
