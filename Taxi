@@ -1,4 +1,4 @@
--- Jeep / Hold N to steer the empty tagged Jeep toward the cursor. J: toggle RC chase camera. All assists require a seated Z tag.
+-- Jeep / Hold N to steer the empty tagged Jeep toward the cursor. J: toggle RC overhead camera. All assists require a seated Z tag.
 -- A/D: dash. W: thruster. V: hover.
 -- P: sky park. C: tap pickup / hold follow / double-tap express.
 -- Z: tag or untag a Jeep. B: valet to cursor. C: recall tagged Jeep. Q: start or cancel NASA. R: emergency landing. F: extra aerial trick.
@@ -277,6 +277,8 @@ local function toggleView(s)
  if s.view then releaseView(s) return end
  local cam=workspace.CurrentCamera
  if not cam then return end
+ -- Follow position only. Rotating with the steering would move the cursor ray.
+ local forward=s.heading
  local view={camera=cam,frame=cam.CFrame,focus=cam.Focus,kind=cam.CameraType}
  s.view=view
  cam.CameraType=Enum.CameraType.Scriptable
@@ -287,10 +289,10 @@ local function toggleView(s)
    return
   end
   local center=s.root.Position+Y*2
-  local arm=Y*10-s.heading*21
+  local arm=Y*29-forward*21
   local hit=workspace:Raycast(center,arm,s.params)
   if hit then arm=arm.Unit*math.max(.5,hit.Distance-1) end
-  local aim=center+s.heading*7
+  local aim=s.root.Position-Y*RIDE_HEIGHT
   cam.CFrame=CFrame.lookAt(center+arm,aim)
   cam.Focus=CFrame.new(aim)
  end
