@@ -1,7 +1,7 @@
--- Meter's Running | one LocalScript in StarterPlayerScripts
+-- Jeep / M controls, hold L to locate. All assists require a seated Z tag.
 -- A/D: dash. W: thruster. V: hover.
 -- P: sky park. C: tap pickup / hold follow / double-tap express.
--- Z: tag or untag a Jeep. B: valet to cursor. C: recall last empty Jeep. Q: start or cancel NASA. R: emergency landing. F: extra aerial trick.
+-- Z: tag or untag a Jeep. B: valet to cursor. C: recall tagged Jeep. Q: start or cancel NASA. R: emergency landing. F: extra aerial trick.
 local Players = game:GetService("Players")
 local Input = game:GetService("UserInputService")
 local Run = game:GetService("RunService")
@@ -210,7 +210,7 @@ local function search(s,hit,emergency)
  return l
 end
 
-local function vehicle()
+local function seatedJeep()
  local ch=player.Character
  local hum=ch and ch:FindFirstChildOfClass("Humanoid")
  local seat=hum and hum.Health>0 and hum.SeatPart
@@ -252,10 +252,14 @@ local function say(line,duration)
  task.delay(duration or 2,function() if token==stamp then status.Visible=false end end)
 end
 local ride
+local occupied
 local badge=label(14,-16,66,238,29)
 badge.BackgroundColor3=Color3.fromRGB(24,25,29)
 badge.TextColor3=Color3.fromRGB(255,220,135)
-local remembered,rememberedJeep
+local autoPark=true
+local idleTime=0
+local locating=false
+local disarmed=false
 local reconnect,interrupted,feedback
 local refresh=0
 local ready=0
@@ -265,6 +269,10 @@ local function stop(message,arrived)
  stamp=stamp+1
  status.Visible=false
  if s then
+  if s.special and not arrived and s.root.Parent and not s.root.Anchored and not s.hum.SeatPart and not occupied(s.jeep) and s.seat.AssemblyRootPart==s.root then
+   local velocity=flat(s.root.AssemblyLinearVelocity)
+   if velocity.Magnitude<90 and s.tracking and not s.cancelOccupied then s.root:ApplyImpulse(-velocity*s.root.AssemblyMass) end
+  end
   s.align:Destroy()
   s.att:Destroy()
   ready=os.clock()+.45
@@ -315,7 +323,7 @@ local function engage(s)
  ride=s
 end
 -- Keep the exact seat and model for this session, never substitute another Jeep.
-local function occupied(jeep)
+occupied=function(jeep)
  for _,seat in ipairs(jeep:GetDescendants()) do
   if seat:IsA("Seat") or seat:IsA("VehicleSeat") then
    if seat.Occupant or seat:FindFirstChild("SeatWeld") then return true end
@@ -327,9 +335,12 @@ end
 local tagged
 local garage
 local function selected()
- if garage then return garage.seat,garage.jeep end
  if tagged then return tagged.seat,tagged.jeep end
- return remembered,rememberedJeep
+end
+local function vehicle()
+ if not tagged then return end
+ local seat,root,jeep,ch=seatedJeep()
+ if seat==tagged.seat and jeep==tagged.jeep then return seat,root,jeep,ch end
 end
 -- Track the last visible color under each override so untag can undo it.
 local function repaint(tag)
@@ -407,29 +418,21 @@ end
 local function toggleTag()
  if garage then return say("Recall the parked Jeep first.") end
  if ride then return say("Finish or cancel the trip first.") end
- local driver,_,jeep=vehicle()
- if not jeep then
-  local params=RaycastParams.new()
-  params.FilterType=Enum.RaycastFilterType.Exclude
-  params.FilterDescendantsInstances={player.Character}
-  local hit=target(params)
-  jeep=hit and hit.Instance:FindFirstAncestor("Jeep")
+ local seat,_,jeep=seatedJeep()
+ if not seat then return say("Sit in the Jeep to tag it.") end
+ if not seat:IsA("VehicleSeat") and jeep:FindFirstChildWhichIsA("VehicleSeat",true) then
+  return say("Use the driver seat to tag.")
  end
- if tagged and (jeep==tagged.jeep or (not jeep and not tagged.jeep:IsDescendantOf(workspace))) then
+ feedback,reconnect,interrupted,refresh=nil,nil,false,0
+ idleTime,disarmed=0,false
+ if tagged and tagged.jeep==jeep then
   clearTag()
-  feedback,reconnect,interrupted,refresh=nil,nil,false,0
-  return say("Tag removed. Using last Jeep.")
+  badge.Visible=false
+  return say("Tag removed. Assists off.")
  end
- if not jeep or not jeep:IsA("Model") then return say("Aim at a Jeep, then press Z.") end
- local seat=jeep:FindFirstChildWhichIsA("VehicleSeat",true) or driver or jeep:FindFirstChildWhichIsA("Seat",true)
- if not seat then return say("No driver seat found.") end
- if not driver and occupied(jeep) then return say("Jeep occupied.") end
- if driver and driver~=seat and not driver:IsA("VehicleSeat") and seat:IsA("VehicleSeat") then return say("Use the driver seat to tag.") end
- if driver then seat=driver end
  clearTag()
  paintTag(jeep,seat)
- feedback,reconnect,interrupted,refresh=nil,nil,false,0
- say("Jeep tagged  |  Z again to clear")
+ say("Jeep tagged   /   M for controls")
 end
 local function available()
  local seat,jeep=selected()
@@ -603,10 +606,19 @@ local function parking(s,person)
  local options={right,near,-right,heading,-heading}
  if v.Magnitude<2.5 and near:Dot(right)<-.25 then options={near,-right,right,heading,-heading} end
  if s.fly then table.insert(options,1,heading) end
+ if s.special=="escort" then
+  options={unit(right*.65-heading,near),unit(-right*.65-heading,near),-heading}
+ elseif s.special=="orbit" then
+  options={near,right,-right,-heading}
+ elseif s.reposition then
+  options={near,unit(near+near:Cross(Y),near),unit(near-near:Cross(Y),near),right,-right}
+ end
  for _,dir in ipairs(options) do
-  local goal=person+dir*10+lead
+  local radius=s.special=="orbit" and 24 or s.special=="escort" and 16 or 10
+  local goal=person+dir*radius+lead
   local hit=workspace:Raycast(goal+Y*7,-Y*30,s.params)
-  if hit and (hit.Position-person).Magnitude>=8 and parkAt(s,person,hit) then
+  local useful=not s.reposition or flat(goal-p).Magnitude>3
+  if useful and hit and (hit.Position-person).Magnitude>=8 and parkAt(s,person,hit) then
    s.side=dir
    return true
   end
@@ -621,9 +633,9 @@ local function summon(valet,mode)
  if hum.SeatPart then return say("Step out first. Q for NASA.") end
  local seat,jeep=selected()
  local root,reason=available()
- if not root then return say(reason=="OCCUPIED" and "Jeep occupied." or "Previous Jeep unavailable.") end
+ if not root then return say(reason=="OCCUPIED" and "Jeep occupied." or "Tag a Jeep from its seat first.") end
  local range=(person.Position-root.Position).Magnitude
- if not valet and range<6 and mode~="follow" then return say("Already nearby.") end
+ if range<4 and not valet then return say("Step clear of the Jeep first.") end
  if range>MAX_RANGE and not garage then return say("Jeep out of range.") end
  local params=RaycastParams.new()
  params.FilterType=Enum.RaycastFilterType.Exclude
@@ -632,7 +644,9 @@ local function summon(valet,mode)
  local s={root=root,seat=seat,jeep=jeep,params=params,height=RIDE_HEIGHT,
   forward=unit(flat(seat.CFrame.LookVector),-Vector3.zAxis),recall=true,person=person,
   hum=hum,retries=0,dodges=0,dir=1,offset=seat.CFrame.Rotation:ToObjectSpace(root.CFrame.Rotation)}
- s.follow=mode=="follow"
+ s.special=(mode=="orbit" or mode=="escort") and mode or nil
+ s.follow=mode=="follow" or s.special~=nil
+ s.reposition=not valet and range<24 and not s.follow
  s.emergencyCall=mode=="express"
  s.fly=not mode and not valet and range>340 and rng:NextNumber()<.28
  if valet then
@@ -644,7 +658,7 @@ local function summon(valet,mode)
   s.valet=hit.Position
  end
  if not parking(s,person.Position) then return say("No clear parking spot nearby.") end
- if garage and not tagged then remembered,rememberedJeep=seat,jeep end
+ idleTime,disarmed=0,valet==true
  releaseGarage()
  engage(s)
  feedback=nil
@@ -655,7 +669,8 @@ local function recallCheck(s,dt)
  local root=s.root
  if not s.person.Parent or s.hum.Health<=0 or s.hum.SeatPart or not s.seat:IsDescendantOf(s.jeep)
   or not s.jeep:IsDescendantOf(workspace) or occupied(s.jeep) then
-  if not s.valet and (not s.person.Parent or s.hum.Health<=0) then interrupted=true end
+  s.cancelOccupied=true
+  if not s.valet and not s.special and (not s.person.Parent or s.hum.Health<=0) then interrupted=true end
   stop(s.valet and "Valet cancelled." or "Recall cancelled.") return false
  end
  if root.Anchored or s.seat.AssemblyRootPart~=root or not root:IsDescendantOf(s.jeep) then
@@ -668,7 +683,7 @@ local function recallCheck(s,dt)
  elseif not s.tracking then
   local moved=(p-s.center).Magnitude
   local close=(root.Position-p).Magnitude<26
-  if close and (s.follow or moved>4 or flat(s.person.AssemblyLinearVelocity).Magnitude>2.5)
+  if close and not s.special and (s.follow or moved>4 or flat(s.person.AssemblyLinearVelocity).Magnitude>2.5)
     and math.abs(root.Position.Y-p.Y)<12 then
    s.tracking=true
    s.elapsed=0
@@ -684,7 +699,7 @@ local function recallCheck(s,dt)
  if s.elapsed>.55 then
   local moved=(root.Position-s.checkpoint).Magnitude
   if moved>=.65 then s.responding=true end
-  local remaining=s.tracking and (p+s.side*10-root.Position).Magnitude or (s.l.b-root.Position).Magnitude
+  local remaining=s.tracking and (s.trackGoal and (s.trackGoal-root.Position).Magnitude or 0) or (s.l.b-root.Position).Magnitude
   if moved<.65 and remaining>4 then
    s.responding=false
    if s.retries>=2 then s.noResponse=true stop("Jeep did not respond.") return false end
@@ -699,17 +714,17 @@ local function recallCheck(s,dt)
  return true
 end
 
-local function begin()
+local function begin(escape)
  local seat,root,jeep,ch=vehicle()
  if not seat then return end
  local params=RaycastParams.new()
  params.FilterType=Enum.RaycastFilterType.Exclude
  params.FilterDescendantsInstances={jeep,ch}
  params.RespectCanCollide=true
- local hit=target(params)
- if not hit then return say("Aim at a wall or the ground.") end
+ local hit=not escape and target(params)
+ if not escape and not hit then return say("Aim at a wall or the ground.") end
  local pos=root.Position
- if (hit.Position-pos).Magnitude>MAX_RANGE then return say("Outside the service area.") end
+ if hit and (hit.Position-pos).Magnitude>MAX_RANGE then return say("Outside the service area.") end
  local floor=workspace:Raycast(pos,-Y*7,params)
  local h=RIDE_HEIGHT
  if floor and floor.Normal.Y>.85 and math.abs(root.AssemblyLinearVelocity.Y)<5 then
@@ -718,7 +733,23 @@ local function begin()
  local s={root=root,seat=seat,jeep=jeep,params=params,height=h,dir=sign(),
   forward=unit(flat(seat.CFrame.LookVector),-Vector3.zAxis),dodges=0,
   offset=seat.CFrame.Rotation:ToObjectSpace(root.CFrame.Rotation)}
- local l=search(s,hit,false)
+ local l
+ if escape then
+  local heading=unit(flat(root.AssemblyLinearVelocity),s.forward)
+  for _,angle in ipairs({0,.75,-.75,1.57,-1.57,pi}) do
+   local dir=heading*cos(angle)+Y:Cross(heading)*sin(angle)
+   local ground=workspace:Raycast(pos+dir*205+Y*85,-Y*420,params)
+   local site=ground and ground.Normal.Y>.8 and siteAt(ground,s)
+   if site then
+    for _,height in ipairs({76,145}) do
+     local arc=flight(pos,site,s.forward,height,0,false)
+     arc.time=1.85
+     if clear(arc,params) then l=arc break end
+    end
+   end
+   if l then break end
+  end
+ else l=search(s,hit,false) end
  if not l then return say("No clear approach nearby.") end
  setRoute(s,l)
  engage(s)
@@ -790,30 +821,44 @@ local function alongside(s,dt)
  local v=flat(s.person.AssemblyLinearVelocity)
  local moving=v.Magnitude>2.5
  local face=unit(v,unit(flat(s.person.CFrame.LookVector),s.forward))
- if moving then
+ local tangent=ZERO
+ local radius=10
+ if s.special=="orbit" then
+  radius=24
+  local angle=dt*1.32*s.dir
+  s.side=unit(s.side*cos(angle)+Y:Cross(s.side)*sin(angle),s.side)
+  tangent=Y:Cross(s.side)*(radius*1.32*s.dir)
+ elseif s.special=="escort" then
+  radius=16
+  local targetSide=unit(face:Cross(Y)*.65-face,s.side)
+  local angle=clamp(math.atan2(s.side:Cross(targetSide).Y,s.side:Dot(targetSide)),-dt*2.8,dt*2.8)
+  s.side=unit(s.side*cos(angle)+Y:Cross(s.side)*sin(angle),s.side)
+ elseif moving then
   local right=face:Cross(Y)
   if s.side:Dot(right)<-.2 then right=-right end
   s.side=unit(s.side:Lerp(right,clamp(dt*4,0,1)),right)
  end
- local goal=runner+s.side*10
+ local goal=runner+s.side*radius
  local hit=workspace:Raycast(goal+Y*7,-Y*36,s.params)
  if not hit or hit.Normal.Y<.72 or (goal-p).Magnitude>72 then
-  if not parking(s,runner) then stop("Pickup route blocked.") end
+  if s.special or not parking(s,runner) then stop("Pickup route blocked.") end
   return
  end
  goal=hit.Position+Y*s.height
  local error=goal-p
- local desired=v+error*4
+ s.trackGoal=goal
+ local desired=v+tangent+error*4
  if desired.Magnitude>86 then desired=desired.Unit*86 end
  if flat(p-runner).Magnitude<7 then
   desired=desired+s.side*24
  end
  local ahead=p+desired*.16
  if sweep(s.l,p,ahead,1,s.params) then
-  if not parking(s,runner) then stop("Pickup route blocked.") end
+  if s.special or not parking(s,runner) then stop("Pickup route blocked.") end
   return
  end
  local heading=moving and face or unit((runner-goal):Cross(hit.Normal),face)
+ if s.special=="orbit" then heading=unit(tangent-s.side*21,face) elseif s.special=="escort" then heading=face end
  s.align.CFrame=CFrame.lookAt(ZERO,heading,hit.Normal)*s.offset
  local accel=(desired-s.root.AssemblyLinearVelocity)*10+Y*workspace.Gravity
  if accel.Magnitude>900 then accel=accel.Unit*900 end
@@ -1017,14 +1062,6 @@ local function manualStep(m,dt)
  end
  if acc.Magnitude>.001 then root:ApplyImpulse(acc*root.AssemblyMass*math.min(dt,.05)) end
 end
-local function remember(seat,jeep)
- if seat and (seat:IsA("VehicleSeat") or not jeep:FindFirstChildWhichIsA("VehicleSeat",true)) then
-  if seat~=remembered then feedback=nil refresh=0 end
-  remembered,rememberedJeep=seat,jeep
-  reconnect=nil
-  interrupted=false
- end
-end
 local function updateLink(dt)
  refresh=refresh-dt
  if refresh>0 then return end
@@ -1061,7 +1098,7 @@ local function updateLink(dt)
  if root then
   local distance=(person.Position-root.Position).Magnitude
   if ride and ride.recall then
-   local mode=ride.valet and "VALET" or ride.follow and "FOLLOW" or ride.emergencyCall and "EXPRESS" or "RECALL"
+   local mode=ride.special and ride.special:upper() or ride.valet and "VALET" or ride.follow and "FOLLOW" or ride.emergencyCall and "EXPRESS" or "RECALL"
    if ride.responding then note=mode.." / MOVING"
    elseif ride.retries>0 then note=mode.." / RETRY "..ride.retries
    else note=mode.." / WAITING" end
@@ -1071,7 +1108,7 @@ local function updateLink(dt)
   else note=feedback or "IDLE" end
   note=string.format("%s  %d st",note,math.floor(distance+.5))
  end
- badge.Text=(tagged and "TAG  " or "JEEP  ")..note
+ badge.Text="JEEP  "..note
  badge.Visible=true
 end
 local pressed,pending
@@ -1107,13 +1144,194 @@ local function callUp(now)
  pressed=nil
  pending=now+.24
 end
+-- The console stays out of the driving view until M is pressed.
+local console=Instance.new("Frame")
+console.Name="JeepConsole"
+console.Size=UDim2.fromOffset(354,414)
+console.AnchorPoint=Vector2.new(0,.5)
+console.Position=UDim2.new(0,18,.5,0)
+console.BackgroundColor3=Color3.fromRGB(23,26,25)
+console.BorderSizePixel=0
+console.Visible=false
+console.Active=true
+console.Parent=gui
+local scale=Instance.new("UIScale",console)
+local ivory=Color3.fromRGB(245,243,227)
+local faint=Color3.fromRGB(169,178,168)
+local amber=Color3.fromRGB(255,197,67)
+local ink=Color3.fromRGB(22,25,24)
+local function field(x,y,w,h,caption,size,button)
+ local o=Instance.new(button and "TextButton" or "TextLabel")
+ o.Position=UDim2.fromOffset(x,y)
+ o.Size=UDim2.fromOffset(w,h)
+ o.BorderSizePixel=0
+ o.BackgroundColor3=Color3.fromRGB(45,50,47)
+ o.BackgroundTransparency=button and 0 or 1
+ o.Font=button and Enum.Font.GothamMedium or Enum.Font.Code
+ o.TextColor3=ivory
+ o.TextXAlignment=Enum.TextXAlignment.Left
+ o.TextSize=size
+ o.Text=caption
+ o.Parent=console
+ return o
+end
+local header=field(0,0,354,44,"   JEEP    /    FIELD CONTROLS",16)
+header.BackgroundTransparency=0
+header.BackgroundColor3=amber
+header.TextColor3=ink
+local close=field(302,6,42,32,"M",15,true)
+close.TextXAlignment=Enum.TextXAlignment.Center
+close.Modal=true
+local title=field(16,53,323,27,"",19)
+title.Font=Enum.Font.GothamBold
+local subtitle=field(16,80,323,21,"",14)
+subtitle.TextColor3=faint
+local tabs={}
+for i,name in ipairs({"Actions","Controls"}) do
+ local tab=field(16+(i-1)*163,113,159,31,name,14,true)
+ tab.TextXAlignment=Enum.TextXAlignment.Center
+ tabs[i]=tab
+end
+local rows={}
+for i=1,5 do
+ local y=156+(i-1)*44
+ local button=field(16,y,322,40,"",15,true)
+ local hint=field(162,y,163,40,"",13)
+ hint.TextXAlignment=Enum.TextXAlignment.Right
+ hint.TextColor3=faint
+ rows[i]={button,hint}
+end
+local foot=field(16,379,325,26,"",13)
+foot.TextColor3=amber
+local shortcuts=field(17,152,323,223,table.concat({
+ "Z       Tag / untag while seated",
+ "Q       NASA launch / cancel",
+ "R / F   Land / air trick",
+ "Y / X   Drive / brake",
+ "Hold mouse to steer",
+ "A / D   Dash left / right",
+ "W / V   Thruster / hover",
+ "C       Pickup / stop remote mode",
+ "Hold C  Follow    2x C  Express",
+ "B / P   Valet / sky park",
+ "Hold L  Locate    M     Close"
+},"\n"),14)
+shortcuts.LineHeight=1.32
+shortcuts.Visible=false
+local finder=label(14,0,0,168,26)
+finder.BackgroundColor3=amber
+finder.TextColor3=ink
+finder.AnchorPoint=Vector2.new(.5,.5)
+local locateUntil=0
+local function locate()
+ local seat=selected()
+ local camera=workspace.CurrentCamera
+ if not (locating or os.clock()<locateUntil) or not camera or not seat or not seat:IsDescendantOf(workspace) then
+  finder.Visible=false return
+ end
+ local pos=seat.Position+Y*6
+ local pt,on=camera:WorldToViewportPoint(pos)
+ local size=camera.ViewportSize
+ local x,y=pt.X,pt.Y
+ local prefix="JEEP"
+ if not on then
+  local dx,dy=x-size.X*.5,y-size.Y*.5
+  if pt.Z<0 then dx,dy=-dx,-dy end
+  if math.abs(dx)+math.abs(dy)<.01 then dy=1 end
+  local factor=math.min((size.X*.5-95)/math.max(.01,math.abs(dx)),(size.Y*.5-48)/math.max(.01,math.abs(dy)))
+  x,y=size.X*.5+dx*factor,size.Y*.5+dy*factor
+  prefix=pt.Z<0 and "BEHIND" or math.abs(dx)>math.abs(dy) and (dx>0 and "RIGHT" or "LEFT") or (dy>0 and "BELOW" or "ABOVE")
+ end
+ local person=player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+ local origin=person and person.Position or camera.CFrame.Position
+ finder.Text=string.format("%s   %d st",prefix,(origin-seat.Position).Magnitude)
+ finder.Position=UDim2.fromOffset(clamp(x,86,size.X-86),clamp(y,18,size.Y-62))
+ finder.Visible=true
+end
+local page=1
+local function present()
+ if not console.Visible then return end
+ local camera=workspace.CurrentCamera
+ if camera then scale.Scale=math.min(1,(camera.ViewportSize.Y-72)/414,(camera.ViewportSize.X-40)/354) end
+ local seat=vehicle()
+ local other=seatedJeep()
+ local active=ride and (ride.special or (ride.recall and "pickup" or "flight"))
+ title.Text=not tagged and "No Jeep tagged" or seat and "Driver seat" or other and "Different Jeep" or "Tagged Jeep"
+ subtitle.Text=not tagged and "Sit in a Jeep and press Z" or seat and (ride and "NASA active" or manual and manual.align and "Hover on" or "Manual drive") or other and "Assists off  /  Z to switch tag" or badge.Text
+ for i,button in ipairs(tabs) do
+  button.TextColor3=i==page and ink or faint
+  button.BackgroundColor3=i==page and ivory or Color3.fromRGB(45,50,47)
+ end
+ shortcuts.Visible=page==2
+ local remote=tagged and not other and not ride
+ local items={
+  {"Escort","Rear shoulder",remote},
+  {"Orbit","Circle around me",remote},
+  {"Emergency escape","Seated launch",seat and not ride},
+  {"Auto-park",autoPark and (idleTime>0 and math.ceil(15-idleTime).."s left" or "On  /  15s") or "Off",true},
+  {active and "Stop "..active or "Locate Jeep",active and "Cancel" or "Show for 5s",ride or tagged}
+ }
+ for i,row in ipairs(rows) do
+  local action=items[i]
+  row[1].Text="   "..action[1]
+  row[2].Text=action[2]
+  row[1].Visible=page==1
+  row[2].Visible=page==1
+  row[1].Active=not not action[3]
+  row[1].AutoButtonColor=not not action[3]
+  row[1].TextColor3=action[3] and ivory or Color3.fromRGB(121,128,122)
+  row[2].TextColor3=i==4 and autoPark and amber or faint
+ end
+ foot.Text=page==2 and "Only your tagged Jeep has assists." or disarmed and "Valet spot held until you return." or "Auto-park waits beyond 30 studs."
+end
+local function menuOpen(open)
+ clearGesture()
+ if manual then manual.steering=false manual.burn=nil end
+ console.Visible=open
+ present()
+end
+close.Activated:Connect(function() menuOpen(false) end)
+for i,tab in ipairs(tabs) do
+ tab.Activated:Connect(function() page=i present() end)
+end
+for i,row in ipairs(rows) do
+ row[1].Activated:Connect(function()
+  if not console.Visible or page~=1 or not row[1].Active then return end
+  if i==4 then autoPark=not autoPark idleTime=0 present() return end
+  menuOpen(false)
+  if i<=2 then
+   if not ride and tagged then reconnect=nil interrupted=false summon(false,i==1 and "escort" or "orbit") end
+  elseif i==3 then
+   if not ride and vehicle() then begin(true) if ride then clearManual() end end
+  elseif ride then stop("Cancelled.")
+  else locateUntil=os.clock()+5 end
+ end)
+end
+local function autoStep(dt)
+ if not autoPark or disarmed or not tagged or garage or ride or reconnect or pending or pressed then idleTime=0 return end
+ local ch=player.Character
+ local hum=ch and ch:FindFirstChildOfClass("Humanoid")
+ local person=ch and ch:FindFirstChild("HumanoidRootPart")
+ if not person or not hum or hum.Health<=0 or hum.SeatPart then idleTime=0 return end
+ local root=available()
+ if not root or root.AssemblyLinearVelocity.Magnitude>3 or (root.Position-person.Position).Magnitude<=30 then idleTime=0 return end
+ idleTime=idleTime+dt
+ if idleTime>=15 then
+  idleTime=0
+  skyPark()
+ end
+end
+
 Input.InputBegan:Connect(function(input,processed)
  if processed or Input:GetFocusedTextBox() then return end
  local key=input.KeyCode
+ if key==K.M then menuOpen(not console.Visible) return end
+ if key==K.L then locating=true return end
+ if console.Visible then return end
  if key==K.C then callDown(os.clock()) return end
  if key==K.P or key==K.Z or key==K.B or key==K.Q then clearGesture() end
  if key==K.P then reconnect=nil interrupted=false skyPark() return end
- if key==K.Z then toggleTag() return end
+ if key==K.Z then toggleTag() if not vehicle() then clearManual() end return end
  if key==K.B then
   reconnect=nil
   interrupted=false
@@ -1130,7 +1348,6 @@ Input.InputBegan:Connect(function(input,processed)
  end
  local seat,root,jeep,ch=vehicle()
  if not seat then return end
- remember(seat,jeep)
  if key==K.Q then
   if os.clock()>=ready then
    begin()
@@ -1147,27 +1364,36 @@ Input.InputBegan:Connect(function(input,processed)
  elseif input.UserInputType==Enum.UserInputType.MouseButton1 then m.steering=true end
 end)
 Input.InputEnded:Connect(function(input)
+ if input.KeyCode==K.L then locating=false end
  if input.KeyCode==K.C then callUp(os.clock()) return end
  if not manual then return end
  if input.KeyCode==K.W then manual.burn=nil end
  if input.UserInputType==Enum.UserInputType.MouseButton1 then manual.steering=false end
 end)
+local uiElapsed=0
 Run.PreSimulation:Connect(function(dt)
+ uiElapsed=uiElapsed+dt
+ if uiElapsed>=.2 then
+  autoStep(math.min(uiElapsed,.4))
+  present()
+  uiElapsed=0
+ end
+ locate()
  checkGarage(dt)
  if Input:GetFocusedTextBox() then clearGesture() else tickGesture(os.clock()) end
  updateLink(dt)
  if ride then step(dt) return end
  local seat,root,jeep,ch=vehicle()
- if seat and seat~=remembered then remember(seat,jeep) end
+ if seat then idleTime=0 disarmed=false end
  if manual then
   local m=state(seat,root,jeep,ch)
   if m then manualStep(m,dt) end
  end
 end)
-local function reset() clearGesture() clearManual() stop() end
+local function reset() locating=false locateUntil=0 idleTime=0 menuOpen(false) clearManual() stop() end
 Input.WindowFocusReleased:Connect(reset)
 player.CharacterRemoving:Connect(function()
- if ride and ride.recall and not ride.valet then interrupted=true end
+ if ride and ride.recall and not ride.valet and not ride.special then interrupted=true end
  reconnect=nil
  badge.Visible=false
  reset()
