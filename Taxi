@@ -60,12 +60,16 @@ local function plan(a,b,id,v,forward)
  if v.simple then
   return {leg(a,b,"direct",v.height or 0,v.bend or 0,math.max(.85,math.sqrt((v.height or 0)/60),math.abs(v.bend or 0)/80))}
  end
- local apex=flat(a:Lerp(b,.42))+Y*(math.max(a.Y,b.Y)+415*v.scale)
- return {leg(a,apex,"rocket",0,0,3.1),leg(apex,b,"reentry",0,38*v.scale*v.dir,3.2)}
+ local apex=flat(a:Lerp(b,.42))+Y*(math.max(a.Y,b.Y)+715*v.scale)
+ return {leg(a,apex,"rocket",0,0,3.85),leg(apex,b,"reentry",0,38*v.scale*v.dir,3.85)}
 end
 
 local function cast(p,q,params)
  local v=q-p
+ if v.Magnitude>900 then
+  local m=p+v*.5
+  return cast(p,m,params) or cast(m,q,params)
+ end
  if v.Magnitude<.01 then return nil end
  local center=p+Y*.45
  return workspace:Blockcast(CFrame.lookAt(center,center+unit(flat(v),Vector3.zAxis)),BOX,v,params)
@@ -184,6 +188,193 @@ local function trace(s,a,b,v)
  return {l}
 end
 
+-- Rank actual scenery in the travel corridor. No hard-coded map names or coordinates.
+local function scenery(s,a,b,f,right,len)
+ local mid=(a+b)*.5+Y*18
+ local params=OverlapParams.new()
+ params.FilterType=Enum.RaycastFilterType.Exclude
+ params.FilterDescendantsInstances=s.params.FilterDescendantsInstances
+ params.RespectCanCollide=true
+ local found=workspace:GetPartBoundsInBox(CFrame.lookAt(mid,mid+f),
+  Vector3.new(176,110+math.abs(b.Y-a.Y),len),params)
+ local list={}
+ for _,part in ipairs(found) do
+  local size=part.Size
+  local wide=math.max(size.X,size.Z)
+  if part.Anchored and part.CanCollide and wide<105 and size.Y<100
+    and (size.Y>3 or math.min(size.X,size.Z)>7) then
+   local x=(part.Position-a):Dot(f)
+   local z=(part.Position-a):Dot(right)
+   local top=part.Position.Y+size.Y*.5
+   local base=a.Y+(b.Y-a.Y)*x/len
+   local radius=flat(size).Magnitude*.5
+   local margin=math.max(24,radius+16)
+   if x>margin and x<len-margin and top>base+1 and top<base+90
+    and math.abs(z)<math.min(84,len*.46) then
+    local score=math.abs(x/len-.5)*38+math.abs(z)*.42+rng:NextNumber()*21
+    if s.id==2 and radius>22 then score=score+35 end
+    if s.id==3 then score=score-math.min(24,radius) end
+    table.insert(list,{x=x,z=z,r=radius,top=top,score=score})
+   end
+  end
+ end
+ table.sort(list,function(u,v) return u.score<v.score end)
+ local picks={}
+ for _,c in ipairs(list) do
+  local unique=true
+  for _,p in ipairs(picks) do
+   if (p.x-c.x)^2+(p.z-c.z)^2<18^2 then unique=false break end
+  end
+  if unique then table.insert(picks,c) end
+  if #picks==4 then break end
+ end
+ return picks
+end
+
+-- Find an opening across a fence by sweeping the chassis sideways along it.
+local function opening(s,a,f,right,len,hit)
+ local x=(hit.Position-a):Dot(f)
+ if x<9 or x>len-9 or math.abs(hit.Normal.Y)>.45 then return end
+ local center=a+f*x
+ local span=math.min(13,x*.72,(len-x)*.72)
+ for i=1,14 do
+  for _,d in ipairs({1,-1}) do
+   local z=i*5*d
+   local p=center+right*z
+   if not cast(p-f*span,p+f*span,s.params) then
+    local floor=workspace:Raycast(p+Y*4,-Y*12,s.params)
+    if floor and floor.Normal.Y>.75 then
+     return {x=x,z=z,r=0,gate=true,top=p.Y}
+    end
+   end
+  end
+ end
+end
+
+-- A tangent approach, one banked revolution and a continuous exit.
+-- The ground driver also looks for a passage on either side of the circle.
+local function desertLine(s,a,b,f,right,len,c,d,orbit)
+ local drift=s.id==2
+ local radius=clamp(c.r+(drift and 16 or 24),drift and 19 or 34,76)
+ local offset=c.gate and c.z or c.z-radius*d
+ if not orbit and not c.gate and not drift then offset=c.z end
+ local x=c.x
+ local anchors={{x=0,z=0},{x=x,z=offset},{x=len,z=0}}
+ if drift and not c.gate then
+  for j=2,1,-1 do
+   local u,v=anchors[j],anchors[j+1]
+   local p=a+f*u.x+right*u.z
+   local q=a+f*v.x+right*v.z
+   local hit=cast(p,q,s.params)
+   if hit then
+    local g=opening(s,a,f,right,len,hit)
+    if g and g.x>u.x+7 and g.x<v.x-7 then table.insert(anchors,j+1,g) end
+   end
+  end
+ end
+ local l={a=a,b=b,f=f,side=right,kind=drift and "drift" or "free",dir=d,
+  points={{p=a,d=0}},length=0,h=0,bend=0,reverse=f:Dot(s.forward)<-.45}
+ local samples={}
+ for j=1,#anchors-1 do
+  local u,v=anchors[j],anchors[j+1]
+  local width=v.x-u.x
+  local count=math.max(10,math.ceil((width+math.abs(v.z-u.z))/5))
+  for i=1,count do
+   local t=i/count
+   local at=u.x+t*width
+   local swing=math.min(width*.19,drift and 46 or 18)*sin(pi*t)^2*d*(j%2==1 and 1 or -1)
+   local z=u.z+(v.z-u.z)*ease(t)+swing
+   local p=a:Lerp(b,at/len)+right*z
+   table.insert(samples,p)
+   if i==count and v.x==x and orbit then
+    l.first=#samples
+    for k=1,80 do
+     local angle=2*pi*k/80
+     table.insert(samples,p+f*(radius*sin(angle))+right*(radius*d*(1-cos(angle))))
+    end
+    l.final=#samples
+   end
+  end
+ end
+ -- Shape local jumps around rooftops and fences, leaving the sand between them low.
+ local lift={}
+ if not drift then
+  for i,p in ipairs(samples) do
+   local hit=workspace:Raycast(p+Y*180,-Y*190,s.params)
+   local h=hit and hit.Position.Y-p.Y or -10
+   if l.first and i>=l.first and i<=l.final then
+    h=math.max(h,c.top-p.Y+4)
+   end
+   if h>0 then
+    local peak=h+12
+    local reach=clamp(peak*1.6,32,130)
+    for _,step in ipairs({-1,1}) do
+     local j,dist=i,0
+     while samples[j] and dist<reach do
+      lift[j]=math.max(lift[j] or 0,peak*ease(1-dist/reach))
+      if not samples[j+step] then break end
+      dist=dist+(samples[j+step]-samples[j]).Magnitude
+      j=j+step
+     end
+    end
+   end
+  end
+ end
+ local prev=a
+ for i,p in ipairs(samples) do
+  if i==#samples then p=b
+  elseif drift then
+   local hit=workspace:Raycast(flat(p)+Y*(prev.Y+5),-Y*16,s.params)
+   if not hit or hit.Normal.Y<.68 then return end
+   p=flat(p)+Y*(hit.Position.Y+RIDE_HEIGHT)
+  else
+   p=p+Y*(lift[i] or 0)
+  end
+  if drift and math.abs(p.Y-prev.Y)>4 then return end
+  if cast(prev,p,s.params) then return end
+  l.length=l.length+(p-prev).Magnitude
+  table.insert(l.points,{p=p,d=l.length})
+  if i==l.first then l.circleIn=l.length end
+  if i==l.final then l.circleOut=l.length end
+  prev=p
+ end
+ local cruise=drift and (orbit and math.min(92,math.sqrt(radius*290)) or 95)
+  or (orbit and math.min(160,math.sqrt(radius*480)) or 176)
+ l.entry=clamp(s.root.AssemblyLinearVelocity:Dot(f)/cruise,0,.8)
+ l.time=math.max(1.9,l.length/(cruise*(.82+.09*l.entry)))
+ return {l}
+end
+
+local function desert(s,a,b,dir,flair)
+ local len=flat(b-a).Magnitude
+ if len<54 or math.abs(a.Y-b.Y)>50 or (s.dodges or 0)>0 then return end
+ local f=flat(b-a).Unit
+ local right=f:Cross(Y)
+ local picks=scenery(s,a,b,f,right,len)
+ for _,c in ipairs(picks) do
+  local prefer=c.z>=0 and 1 or -1
+  local circle=(s.id==2 and flair>.25) or (s.id==3 and flair>.43)
+  if circle then
+   for _,d in ipairs({prefer,-prefer}) do
+    local legs=desertLine(s,a,b,f,right,len,c,d,true)
+    if legs then return legs end
+   end
+  end
+  local legs=desertLine(s,a,b,f,right,len,c,prefer,false)
+  if legs then return legs end
+ end
+ if s.id==2 then
+  local hit=cast(a,b,s.params)
+  local gate=hit and opening(s,a,f,right,len,hit)
+  if gate then
+   for _,d in ipairs({dir,-dir}) do
+    local legs=desertLine(s,a,b,f,right,len,gate,d,false)
+    if legs then return legs end
+   end
+  end
+ end
+end
+
 local function search(s,a,b,emergency)
  local dir=sign()
  if not emergency then
@@ -196,6 +387,8 @@ local function search(s,a,b,emergency)
    end
   else
    local flair=rng:NextNumber()
+   local scenic=desert(s,a,b,dir,flair)
+   if scenic then return scenic end
    local loop=s.id==3 and flat(b-a).Magnitude>175 and math.abs(a.Y-b.Y)<28 and flair>.69
    for _,scale in ipairs({1,.68,.36,.16,.06}) do
     for _,d in ipairs({dir,-dir}) do
@@ -387,8 +580,8 @@ local function steer(s,l,t,velocity,dt)
   pitch=1.48*sin(pi*t)
   roll=2*d*a
  elseif k=="reentry" then
-  pitch=-2*spin
-  yaw=d*spin
+  pitch=-1.47*ease(t/.18)*ease((1-t)/.19)
+  roll=2*d*spin
  elseif l.points then
   local path=progress(l,t)*l.length
   local look=math.min(11,l.length*.07)
@@ -399,7 +592,17 @@ local function steer(s,l,t,velocity,dt)
   local incoming=unit(flat(here-before),dir)
   local outgoing=unit(flat(after-here),dir)
   local turn=incoming:Cross(outgoing).Y
-  if k=="drift" then
+  if l.circleIn and path>=l.circleIn and path<=l.circleOut then
+   local u=(path-l.circleIn)/(l.circleOut-l.circleIn)
+   local bank=ease(u/.1)*ease((1-u)/.1)
+   if k=="drift" then
+    yaw=-d*1.12*bank
+    roll=d*.16*bank
+   else
+    roll=-d*(1.13*bank+2*pi*ease((u-.32)/.45))
+    pitch=.16*sin(2*pi*u)
+   end
+  elseif k=="drift" then
    -- Opposite lock follows actual curvature, then the car stops broadside.
    local slide=clamp(turn*3.8,-1,1)
    local finish=ease((t-.76)/.21)
