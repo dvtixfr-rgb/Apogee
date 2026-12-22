@@ -14,397 +14,166 @@ local function ease(t) t=clamp(t,0,1) return t*t*(3-2*t) end
 local function sign() return rng:NextInteger(0,1)==0 and -1 or 1 end
 local MAX_RANGE, RIDE_HEIGHT = 1500, 3.5
 local BOX = Vector3.new(9,5,11) -- tune for chassis width, height, length
-local drivers={"NASA","Drift King","Veteran"}
-local jokes={"Your luggage is still in orbit.","Tires are a subscription.","I used to drive the school bus."}
-local last=0
-local function draw()
- local id
- repeat id=rng:NextInteger(1,3) until id~=last
- return id
-end
-
--- Sample by distance so a bend or stunt doesn't reset the throttle.
-local function progress(l,t)
- local ramp=.18
- local start=l.entry or 0
- local area=1-ramp+start*ramp*.5
- if t<ramp then return (start*t+(1-start)*t*t/(2*ramp))/area end
- if t>1-ramp then return 1-(1-t)^2/(2*ramp*area) end
- return (t-ramp*.5*(1-start))/area
-end
-local function along(l,d)
- local pts=l.points
- if d<=0 then return l.a end
- if d>=l.length then return l.b end
- local lo,hi=1,#pts
- while hi-lo>1 do
-  local m=math.floor((lo+hi)/2)
-  if pts[m].d<d then lo=m else hi=m end
- end
- local a,b=pts[lo],pts[hi]
- return a.p:Lerp(b.p,(d-a.d)/(b.d-a.d))
+-- One continuous flight. The final segment approaches along the surface normal.
+local function flight(a,site,heading,height,bend,emergency)
+ local b=site.pos
+ local endPoint=b+site.n*(site.wall and 28 or 16)
+ local f=unit(flat(endPoint-a),heading)
+ local dist=flat(endPoint-a).Magnitude
+ local peak=math.max(a.Y,endPoint.Y)+height
+ local time=math.max(3.6,(peak-a.Y)/260,(peak-endPoint.Y)/260,dist/225,math.sqrt(dist/100))
+ if height>0 then time=math.max(time,5.6+height/340) end
+ if emergency then time=math.max(.9,(a-b).Magnitude/185,math.sqrt((a-b).Magnitude/95)) end
+ return {a=a,b=b,site=site,f=f,side=f:Cross(Y),height=height,bend=bend,
+  entry=endPoint,peak=peak,time=time,emergency=emergency}
 end
 local function sample(l,t)
- if l.points then return along(l,progress(l,t)*l.length) end
- if l.kind=="rocket" then
-  return l.a+flat(l.b-l.a)*ease((t-.22)/.78)+Y*(l.b.Y-l.a.Y)*ease(t/.86)
+ t=clamp(t,0,1)
+ if l.emergency then
+  if l.depart then
+   local step=l.a+l.depart*14
+   local split=.62/l.time
+   if t<split then return l.a:Lerp(step,ease(t/split)) end
+   return step:Lerp(l.b,ease((t-split)/(1-split)))
+  end
+  return l.a:Lerp(l.b,ease(t))
  end
- return l.a:Lerp(l.b,ease(t))+(Y*l.h+l.side*l.bend)*sin(pi*t)^2
+ if t>=.88 then return l.entry:Lerp(l.b,ease((t-.88)/.12)) end
+ local u=t/.88
+ local across=ease((u-.11)/.74)
+ local p=l.a:Lerp(l.entry,across)
+ local y
+ if u<.5 then y=l.a.Y+(l.peak-l.a.Y)*ease(2*u)
+ else y=l.peak+(l.entry.Y-l.peak)*ease(2*u-1) end
+ return flat(p)+Y*y+l.side*(l.bend*sin(pi*across)^2)
 end
-local function plan(a,b,id,v,forward)
- local f=unit(flat(b-a),forward)
- local function leg(p,q,kind,h,bend,duration)
-  return {a=p,b=q,kind=kind,h=h,bend=bend,dir=v.dir,f=f,side=f:Cross(Y),
-    time=math.max(duration,(q-p).Magnitude/190,math.sqrt((q-p).Magnitude/160))}
- end
- if v.simple then
-  return {leg(a,b,"direct",v.height or 0,v.bend or 0,math.max(.85,math.sqrt((v.height or 0)/60),math.abs(v.bend or 0)/80))}
- end
- local apex=flat(a:Lerp(b,.42))+Y*(math.max(a.Y,b.Y)+715*v.scale)
- return {leg(a,apex,"rocket",0,0,3.85),leg(apex,b,"reentry",0,38*v.scale*v.dir,3.85)}
+local function control(l,t,p,v)
+ local goal=sample(l,t)
+ local h=.002
+ local nextPos=sample(l,t+h)
+ local prev=sample(l,t-h)
+ local velocity=(nextPos-prev)*(.5/(h*l.time))
+ local accel=(nextPos+prev-goal*2)*(1/(h*l.time)^2)
+ if t>=1 then velocity=ZERO accel=ZERO end
+ local error=goal-p
+ local fine=t>.88 or l.emergency
+ return accel+(velocity-v)*(fine and 19 or 15)+error*(fine and 105 or 76),error.Magnitude
 end
 
-local function cast(p,q,params)
- local v=q-p
- if v.Magnitude>900 then
-  local m=p+v*.5
-  return cast(p,m,params) or cast(m,q,params)
+local function sweep(l,p,q,t,params)
+ local delta=q-p
+ if delta.Magnitude<.01 then return false end
+ local frame=CFrame.lookAt(p,p+l.f)
+ local size=BOX
+ if l.depart and t*l.time<=.62 then
+  frame=CFrame.new(p)*l.departRot
+  size=Vector3.new(9,4.4,11)
+ elseif t>=.88 and not l.emergency then
+  frame=CFrame.new(p)*l.site.rotation
+  size=Vector3.new(9,4.4,11)
+ elseif t>.08 and t<.83 and not l.emergency then
+  size=Vector3.new(11,10,11)
  end
- if v.Magnitude<.01 then return nil end
- local center=p+Y*.45
- return workspace:Blockcast(CFrame.lookAt(center,center+unit(flat(v),Vector3.zAxis)),BOX,v,params)
+ return workspace:Blockcast(frame,size,delta,params)~=nil
 end
-local function clear(legs,params)
- for _,l in ipairs(legs) do
-  local p=l.a
-  local count=math.max(20,math.ceil(((l.b-l.a).Magnitude+2*l.h+3*math.abs(l.bend))/10))
-  for j=1,count do
-   local q=sample(l,j/count)
-   if cast(p,q,params) then return false end
-   p=q
-  end
+local function clear(l,params)
+ local p=l.a
+ local count=math.max(40,math.ceil(((l.b-l.a).Magnitude+2*l.height)/24))
+ for i=1,count do
+  local t=i/count
+  local q=sample(l,t)
+  if sweep(l,p,q,t,params) then return false end
+  p=q
  end
  return true
 end
--- Use a full width sweep for the Jeep and build a distance table in one pass.
-local function trace(s,a,b,v)
- local drift=s.id==2
- local length=flat(b-a).Magnitude
- if length<4 then return end
- local f=unit(flat(b-a),s.forward)
- local side=f:Cross(Y)
- local d=v.dir
- local speed=s.root.AssemblyLinearVelocity
- local entry=clamp(flat(speed):Dot(f),0,185)
- local reverse=f:Dot(s.forward)<-.45
- local l={a=a,b=b,f=f,side=side,kind=drift and "drift" or "free",
-  dir=d,points={{p=a,d=0}},length=0,h=0,bend=0,reverse=reverse}
- local function push(p)
-  local prev=l.points[#l.points].p
-  local span=(p-prev).Magnitude
-  if span<.001 then return true end
-  if cast(prev,p,s.params) then return false end
-  l.length=l.length+span
-  table.insert(l.points,{p=p,d=l.length})
-  return true
- end
- local width=math.min(82,math.max(11,length*.34))*v.scale
- local turns=math.min(5,1+math.floor(length/310))
- local function horizontal(t)
-  local off
-  if drift then
-   -- Alternating sweeps, then hook across the destination under opposite lock.
-   off=width*(sin((turns+.35)*pi*t)*math.max(0,sin(pi*t))^.65 + .64*sin(2*pi*t))
-   if t>.68 then off=off+width*.52*sin(pi*(t-.68)/.32)^2 end
-  else
-   off=width*(reverse and 1 or .38)*sin(pi*t)
-   if v.loop then off=width*.24*sin(2*pi*t)^2 end
-  end
-  return a:Lerp(b,t)+side*(off*d)
- end
- local drop=a.Y-b.Y
- local n=math.max(48,2*math.ceil(length/12))
- local rise=0
- local peak=.5
- local obstacle=false
- if not drift then
-  -- Probe rooftops along the candidate line. Fit the jump to the tallest obstruction.
-  for i=1,n-1 do
-   local t=i/n
-   local p=horizontal(t)
-   local hit=workspace:Raycast(p+Y*500,-Y*510,s.params)
-   if hit and hit.Position.Y>p.Y+1 then
-    local needed=(hit.Position.Y+10-p.Y)/math.max(.04,sin(pi*t))
-    if needed>rise then rise=needed peak=t obstacle=true end
-   end
-  end
-  if rise>520 then return end
-  if not obstacle and not v.loop and drop<40 then
-   rise=math.min(95,length*(.10+.16*v.flair)+entry*.14)*v.scale
-  end
-  if v.loop and not obstacle then rise=0 end
-  l.h=rise
-  l.peak=peak
- end
- local function point(t)
-  local p=horizontal(t)
-  if drift then
-   local prev=l.points[#l.points].p
-   local hit=workspace:Raycast(flat(p)+Y*(prev.Y+5),-Y*16,s.params)
-   if not hit or hit.Normal.Y<.67 or math.abs(hit.Position.Y+RIDE_HEIGHT-prev.Y)>4 then return nil end
-   return flat(p)+Y*(hit.Position.Y+RIDE_HEIGHT)
-  end
-  if drop>40 and not obstacle and not v.loop then
-   l.dive=true
-   return flat(p)+Y*(a.Y-drop*ease((t-.12)/.83)+14*sin(pi*t))
-  end
-  if not obstacle and not v.loop and math.abs(drop)<8 then
-   local runway=clamp(.36-entry/800,.14,.36)
-   local flight=clamp((t-runway)/(.95-runway),0,1)
-   l.peak=(runway+.95)*.5
-   return p+Y*(rise*sin(pi*flight)^2)
-  end
-  return p+Y*(rise*sin(pi*t))
- end
- for i=1,n do
-  local t=i/n
-  local p=i==n and b or point(t)
-  if not p or (drift and math.abs(p.Y-l.points[#l.points].p.Y)>4) or not push(p) then return end
-  if i==n/2 and v.loop and not drift and not obstacle then
-   local radius=math.min(65,length*.19)
-   l.loopStart=l.length
-   for j=1,80 do
-    local theta=j*pi/40
-    if not push(p+f*(radius*sin(theta))+Y*(radius*(1-cos(theta)))) then return end
-   end
-   l.loopEnd=l.length
-  end
- end
- local cruise=drift and clamp(42+length*.22,46,108) or clamp(115+length*.21+entry*.25,125,230)
- if l.loopStart then cruise=math.min(cruise,155) end
- l.entry=clamp(entry/cruise,0,.88)
- l.time=math.max(drift and 1.65 or 1.05,l.length/(cruise*(.82+.09*l.entry)))
- l.trick=not drift and not l.loopStart and not l.dive and rise>26 and l.time>1.65 and v.flair>.46
- return {l}
-end
 
--- Rank actual scenery in the travel corridor. No hard-coded map names or coordinates.
-local function scenery(s,a,b,f,right,len)
- local mid=(a+b)*.5+Y*18
- local params=OverlapParams.new()
- params.FilterType=Enum.RaycastFilterType.Exclude
- params.FilterDescendantsInstances=s.params.FilterDescendantsInstances
- params.RespectCanCollide=true
- local found=workspace:GetPartBoundsInBox(CFrame.lookAt(mid,mid+f),
-  Vector3.new(176,110+math.abs(b.Y-a.Y),len),params)
- local list={}
- for _,part in ipairs(found) do
-  local size=part.Size
-  local wide=math.max(size.X,size.Z)
-  if part.Anchored and part.CanCollide and wide<105 and size.Y<100
-    and (size.Y>3 or math.min(size.X,size.Z)>7) then
-   local x=(part.Position-a):Dot(f)
-   local z=(part.Position-a):Dot(right)
-   local top=part.Position.Y+size.Y*.5
-   local base=a.Y+(b.Y-a.Y)*x/len
-   local radius=flat(size).Magnitude*.5
-   local margin=math.max(24,radius+16)
-   if x>margin and x<len-margin and top>base+1 and top<base+90
-    and math.abs(z)<math.min(84,len*.46) then
-    local score=math.abs(x/len-.5)*38+math.abs(z)*.42+rng:NextNumber()*21
-    if s.id==2 and radius>22 then score=score+35 end
-    if s.id==3 then score=score-math.min(24,radius) end
-    table.insert(list,{x=x,z=z,r=radius,top=top,score=score})
-   end
+-- Test wheel support, not just the center pixel, before choosing a parking spot.
+local function siteAt(hit,s)
+ if not hit or hit.Normal.Y<-.32 then return end
+ local n=hit.Normal
+ local wall=math.abs(n.Y)<.36
+ if not wall and n.Y<.62 then return end
+ if wall and not hit.Instance.Anchored then return end
+ local forward=wall and Y or unit(flat(hit.Position-s.root.Position),s.forward)
+ forward=unit(forward-n*forward:Dot(n),s.forward)
+ local rot=CFrame.lookAt(ZERO,forward,n)
+ local pos=hit.Position+n*s.height
+ for _,x in ipairs({-2.7,2.7}) do
+  for _,z in ipairs({-3.6,3.6}) do
+   local corner=pos+rot.RightVector*x+rot.LookVector*z
+   local check=workspace:Raycast(corner,n*(-s.height-1.6),s.params)
+   if not check or check.Normal:Dot(n)<.88 or math.abs(check.Distance-s.height)>1.3 then return end
   end
  end
- table.sort(list,function(u,v) return u.score<v.score end)
- local picks={}
- for _,c in ipairs(list) do
-  local unique=true
-  for _,p in ipairs(picks) do
-   if (p.x-c.x)^2+(p.z-c.z)^2<18^2 then unique=false break end
-  end
-  if unique then table.insert(picks,c) end
-  if #picks==4 then break end
- end
- return picks
+ return {pos=pos,n=n,wall=wall,rotation=rot,point=hit.Position,part=hit.Instance}
 end
-
--- Find an opening across a fence by sweeping the chassis sideways along it.
-local function opening(s,a,f,right,len,hit)
- local x=(hit.Position-a):Dot(f)
- if x<9 or x>len-9 or math.abs(hit.Normal.Y)>.45 then return end
- local center=a+f*x
- local span=math.min(13,x*.72,(len-x)*.72)
- for i=1,14 do
-  for _,d in ipairs({1,-1}) do
-   local z=i*5*d
-   local p=center+right*z
-   if not cast(p-f*span,p+f*span,s.params) then
-    local floor=workspace:Raycast(p+Y*4,-Y*12,s.params)
-    if floor and floor.Normal.Y>.75 then
-     return {x=x,z=z,r=0,gate=true,top=p.Y}
-    end
-   end
+local function route(s,site,emergency,quick)
+ local p=s.root.Position
+ if emergency then
+  local l=flight(p,site,s.forward,0,0,true)
+  if s.parked then
+   l.depart=s.l.site.n
+   l.departRot=s.l.site.rotation
+   l.time=l.time+.62
+  end
+  if clear(l,s.params) then return l end
+  return
+ end
+ local dir=s.dir
+ local heights=quick and {715,100} or {715,465,230,85,24}
+ for _,height in ipairs(heights) do
+  local bend=math.min(height*.15,math.max(22,flat(site.pos-p).Magnitude*.14))
+  for _,side in ipairs(quick and {0} or {dir,-dir,0}) do
+   local l=flight(p,site,s.forward,height,side*bend,false)
+   if clear(l,s.params) then return l end
   end
  end
 end
-
--- A tangent approach, one banked revolution and a continuous exit.
--- The ground driver also looks for a passage on either side of the circle.
-local function desertLine(s,a,b,f,right,len,c,d,orbit)
- local drift=s.id==2
- local radius=clamp(c.r+(drift and 16 or 24),drift and 19 or 34,76)
- local offset=c.gate and c.z or c.z-radius*d
- if not orbit and not c.gate and not drift then offset=c.z end
- local x=c.x
- local anchors={{x=0,z=0},{x=x,z=offset},{x=len,z=0}}
- if drift and not c.gate then
-  for j=2,1,-1 do
-   local u,v=anchors[j],anchors[j+1]
-   local p=a+f*u.x+right*u.z
-   local q=a+f*v.x+right*v.z
-   local hit=cast(p,q,s.params)
-   if hit then
-    local g=opening(s,a,f,right,len,hit)
-    if g and g.x>u.x+7 and g.x<v.x-7 then table.insert(anchors,j+1,g) end
+local function search(s,hit,emergency)
+ local exact=siteAt(hit,s)
+ local l=exact and route(s,exact,emergency,false)
+ if l then return l end
+ -- Expanding rings on the clicked face and on the ground. Sort by actual 3D miss.
+ local candidates={}
+ local wall=math.abs(hit.Normal.Y)<.36
+ local right=unit(hit.Normal:Cross(Y),Vector3.xAxis)
+ local best=math.huge
+ local function consider(h)
+  if not h then return end
+  local miss=(h.Position-hit.Position).Magnitude
+  if miss>=best then return end
+  for _,v in ipairs(candidates) do
+   if (v.hit.Position-h.Position).Magnitude<3 then return end
+  end
+  table.insert(candidates,{hit=h,miss=miss})
+ end
+ local attempts=0
+ for _,radius in ipairs({5,10,16,24,36,52,76,108,150}) do
+  if radius>=best then break end
+  for j=0,11 do
+   local theta=pi*j/6
+   local x,y=radius*cos(theta),radius*sin(theta)
+   if wall and not emergency then
+    consider(workspace:Raycast(hit.Position+right*x+Y*y+hit.Normal*5,hit.Normal*(-11),s.params))
+   end
+   local origin=hit.Position+Vector3.new(x,18,y)
+   consider(workspace:Raycast(origin,-Y*230,s.params))
+  end
+  table.sort(candidates,function(a,b) return a.miss<b.miss end)
+  while #candidates>0 and candidates[1].miss<=radius+1 and attempts<64 do
+   local v=table.remove(candidates,1)
+   local site=siteAt(v.hit,s)
+   if site and (not emergency or not site.wall) then
+    attempts=attempts+1
+    local alt=route(s,site,emergency,true)
+    if alt then best=v.miss l=alt break end
    end
   end
+  if l or attempts>=64 then break end
  end
- local l={a=a,b=b,f=f,side=right,kind=drift and "drift" or "free",dir=d,
-  points={{p=a,d=0}},length=0,h=0,bend=0,reverse=f:Dot(s.forward)<-.45}
- local samples={}
- for j=1,#anchors-1 do
-  local u,v=anchors[j],anchors[j+1]
-  local width=v.x-u.x
-  local count=math.max(10,math.ceil((width+math.abs(v.z-u.z))/5))
-  for i=1,count do
-   local t=i/count
-   local at=u.x+t*width
-   local swing=math.min(width*.19,drift and 46 or 18)*sin(pi*t)^2*d*(j%2==1 and 1 or -1)
-   local z=u.z+(v.z-u.z)*ease(t)+swing
-   local p=a:Lerp(b,at/len)+right*z
-   table.insert(samples,p)
-   if i==count and v.x==x and orbit then
-    l.first=#samples
-    for k=1,80 do
-     local angle=2*pi*k/80
-     table.insert(samples,p+f*(radius*sin(angle))+right*(radius*d*(1-cos(angle))))
-    end
-    l.final=#samples
-   end
-  end
- end
- -- Shape local jumps around rooftops and fences, leaving the sand between them low.
- local lift={}
- if not drift then
-  for i,p in ipairs(samples) do
-   local hit=workspace:Raycast(p+Y*180,-Y*190,s.params)
-   local h=hit and hit.Position.Y-p.Y or -10
-   if l.first and i>=l.first and i<=l.final then
-    h=math.max(h,c.top-p.Y+4)
-   end
-   if h>0 then
-    local peak=h+12
-    local reach=clamp(peak*1.6,32,130)
-    for _,step in ipairs({-1,1}) do
-     local j,dist=i,0
-     while samples[j] and dist<reach do
-      lift[j]=math.max(lift[j] or 0,peak*ease(1-dist/reach))
-      if not samples[j+step] then break end
-      dist=dist+(samples[j+step]-samples[j]).Magnitude
-      j=j+step
-     end
-    end
-   end
-  end
- end
- local prev=a
- for i,p in ipairs(samples) do
-  if i==#samples then p=b
-  elseif drift then
-   local hit=workspace:Raycast(flat(p)+Y*(prev.Y+5),-Y*16,s.params)
-   if not hit or hit.Normal.Y<.68 then return end
-   p=flat(p)+Y*(hit.Position.Y+RIDE_HEIGHT)
-  else
-   p=p+Y*(lift[i] or 0)
-  end
-  if drift and math.abs(p.Y-prev.Y)>4 then return end
-  if cast(prev,p,s.params) then return end
-  l.length=l.length+(p-prev).Magnitude
-  table.insert(l.points,{p=p,d=l.length})
-  if i==l.first then l.circleIn=l.length end
-  if i==l.final then l.circleOut=l.length end
-  prev=p
- end
- local cruise=drift and (orbit and math.min(92,math.sqrt(radius*290)) or 95)
-  or (orbit and math.min(160,math.sqrt(radius*480)) or 176)
- l.entry=clamp(s.root.AssemblyLinearVelocity:Dot(f)/cruise,0,.8)
- l.time=math.max(1.9,l.length/(cruise*(.82+.09*l.entry)))
- return {l}
-end
-
-local function desert(s,a,b,dir,flair)
- local len=flat(b-a).Magnitude
- if len<54 or math.abs(a.Y-b.Y)>50 or (s.dodges or 0)>0 then return end
- local f=flat(b-a).Unit
- local right=f:Cross(Y)
- local picks=scenery(s,a,b,f,right,len)
- for _,c in ipairs(picks) do
-  local prefer=c.z>=0 and 1 or -1
-  local circle=(s.id==2 and flair>.25) or (s.id==3 and flair>.43)
-  if circle then
-   for _,d in ipairs({prefer,-prefer}) do
-    local legs=desertLine(s,a,b,f,right,len,c,d,true)
-    if legs then return legs end
-   end
-  end
-  local legs=desertLine(s,a,b,f,right,len,c,prefer,false)
-  if legs then return legs end
- end
- if s.id==2 then
-  local hit=cast(a,b,s.params)
-  local gate=hit and opening(s,a,f,right,len,hit)
-  if gate then
-   for _,d in ipairs({dir,-dir}) do
-    local legs=desertLine(s,a,b,f,right,len,gate,d,false)
-    if legs then return legs end
-   end
-  end
- end
-end
-
-local function search(s,a,b,emergency)
- local dir=sign()
- if not emergency then
-  if s.id==1 then
-   for _,scale in ipairs({1,.68,.4}) do
-    for _,d in ipairs({dir,-dir}) do
-     local route=plan(a,b,1,{dir=d,scale=scale},s.forward)
-     if clear(route,s.params) then return route end
-    end
-   end
-  else
-   local flair=rng:NextNumber()
-   local scenic=desert(s,a,b,dir,flair)
-   if scenic then return scenic end
-   local loop=s.id==3 and flat(b-a).Magnitude>175 and math.abs(a.Y-b.Y)<28 and flair>.69
-   for _,scale in ipairs({1,.68,.36,.16,.06}) do
-    for _,d in ipairs({dir,-dir}) do
-     local route=trace(s,a,b,{dir=d,scale=scale,flair=flair,loop=loop and scale==1})
-     if route then return route end
-    end
-   end
-  end
- end
- -- Preserve a sideways line on narrowed or elevated detours where possible.
- for _,h in ipairs(emergency and {0,8,20} or {0,30,80,160,280,480}) do
-  for _,x in ipairs(emergency and {0} or {28*dir,-28*dir,0}) do
-   local route=plan(a,b,s.id,{dir=dir,height=h,bend=x,simple=true},s.forward)
-   if clear(route,s.params) then return route end
-  end
- end
+ if l then l.miss=best end
+ return l
 end
 
 local function vehicle()
@@ -459,7 +228,11 @@ local function stop(message,arrived)
   s.align:Destroy()
   s.att:Destroy()
   ready=os.clock()+.45
-  if arrived then say(drivers[s.id][1].."\n"..(s.emergency and "Unscheduled stop." or jokes[s.id]),4) end
+  if arrived then
+   local msg=s.emergency and "Emergency touchdown." or "Your luggage is still in orbit."
+   if s.l.miss then msg=string.format("Touchdown | %.0f studs from target",s.l.miss) end
+   say("NASA\n"..msg,3)
+  end
  end
  if message then say(message) end
 end
@@ -468,11 +241,14 @@ local function target(params)
  if not camera then return end
  local m=Input:GetMouseLocation()
  local ray=camera:ViewportPointToRay(m.X,m.Y)
- local hit=workspace:Raycast(ray.Origin,ray.Direction*3000,params)
- if hit and hit.Normal.Y<.6 then
-  hit=workspace:Raycast(hit.Position-hit.Normal*4+Y*520,-Y*530,params)
- end
- if hit and hit.Normal.Y>=.6 then return hit.Position+Y*RIDE_HEIGHT end
+ return workspace:Raycast(ray.Origin,ray.Direction*3000,params)
+end
+local function setRoute(s,l)
+ s.l=l
+ s.t,s.scan,s.settle=0,0,0
+ s.extra,s.parked=nil,false
+ s.emergency=l.emergency
+ s.initial=s.root.CFrame.Rotation
 end
 local function begin()
  local seat,root,jeep,ch=vehicle()
@@ -481,21 +257,21 @@ local function begin()
  params.FilterType=Enum.RaycastFilterType.Exclude
  params.FilterDescendantsInstances={jeep,ch}
  params.RespectCanCollide=true
- local goal=target(params)
- if not goal then return say("Pick somewhere that exists.") end
+ local hit=target(params)
+ if not hit then return say("Aim at a wall or the ground.") end
  local pos=root.Position
- local dist=(goal-pos).Magnitude
- if dist>MAX_RANGE then return say("Outside the service area.") end
- if dist<5 then return say("You're already there.") end
- local id=draw()
- local s={root=root,seat=seat,jeep=jeep,id=id,params=params,
-  forward=unit(flat(seat.CFrame.LookVector),-Vector3.zAxis),goal=goal,
-  dodges=0,
-  index=1,t=0,scan=0,bank=0,
-  initial=root.CFrame.Rotation,offset=seat.CFrame.Rotation:ToObjectSpace(root.CFrame.Rotation)}
- s.legs=search(s,pos,goal,false)
- if not s.legs then return say("Even I have limits.") end
- last=id
+ if (hit.Position-pos).Magnitude>MAX_RANGE then return say("Outside the service area.") end
+ local floor=workspace:Raycast(pos,-Y*7,params)
+ local h=RIDE_HEIGHT
+ if floor and floor.Normal.Y>.85 and math.abs(root.AssemblyLinearVelocity.Y)<5 then
+  h=clamp(floor.Distance,2.9,5)
+ end
+ local s={root=root,seat=seat,jeep=jeep,params=params,height=h,dir=sign(),
+  forward=unit(flat(seat.CFrame.LookVector),-Vector3.zAxis),dodges=0,
+  offset=seat.CFrame.Rotation:ToObjectSpace(root.CFrame.Rotation)}
+ local l=search(s,hit,false)
+ if not l then return say("No clear approach nearby.") end
+ setRoute(s,l)
  s.att=Instance.new("Attachment")
  s.att.Name="TaxiMount"
  s.att.Parent=root
@@ -510,172 +286,95 @@ local function begin()
  align.Parent=root
  s.align=align
  ride=s
- say(drivers[id].."    |    C / cancel",1.4)
+ say(l.site.wall and "NASA  /  Wall docking" or "NASA  /  Launch",1.5)
 end
 
 local function land(s)
  local p=s.root.Position
- for _,x in ipairs({ZERO,s.forward*16,-s.forward*16,Vector3.xAxis*18,-Vector3.xAxis*18}) do
-  local hit=workspace:Raycast(p+x+Y*2,-Y*1800,s.params)
+ local out=s.l.site.wall and s.l.site.n or s.forward
+ local offsets=s.parked and {out*16,out*32} or {ZERO,out*16,out*32,s.forward*18,-s.forward*18}
+ for _,x in ipairs(offsets) do
+  local hit=workspace:Raycast(p+x+Y*1,-Y*2500,s.params)
   if hit and hit.Normal.Y>.62 then
-   local goal=hit.Position+Y*RIDE_HEIGHT
-   local legs=search(s,p,goal,true)
-   if legs then
-    s.legs,s.goal,s.index,s.t=legs,goal,1,0
-    s.extra,s.emergency,s.wall=nil,true,0
-    s.settle,s.bank=nil,0
-    s.initial=s.root.CFrame.Rotation
-    say("Emergency stop requested.")
-    return
-   end
+   local l=search(s,hit,true)
+   if l then setRoute(s,l) say("Emergency descent.") return end
   end
  end
  say("No clear landing below.")
 end
 local function trick(s)
- if s.extra or s.emergency then return end
- local l=s.legs[s.index]
- if workspace:Raycast(s.root.Position,-Y*13,s.params)
-  or (1-s.t)*l.time<1.05 then return say("Need more airtime.") end
+ if s.parked or s.extra or s.emergency then return end
+ if workspace:Raycast(s.root.Position,-Y*15,s.params)
+  or (.8-s.t)*s.l.time<1.1 then return say("Need more airtime.") end
  s.extra={axis=rng:NextInteger(1,3),dir=sign(),time=0}
 end
-
--- Recheck the upcoming corridor. Probe each side for a near-vertical wall.
-local function scan(s,l,p)
- local ahead=sample(l,math.min(1,s.t+.15/l.time))
- local mid=sample(l,math.min(1,s.t+.075/l.time))
- if (ahead-p).Magnitude>3 and (cast(p,mid,s.params) or cast(mid,ahead,s.params)) then
-  if s.emergency then return stop("Landing obstructed. Manual control.") end
-  if s.dodges>=4 then return stop("Road closed. Meter stopped.") end
-  local legs=search(s,p,s.goal,false)
-  if not legs then return stop("Route blocked. Manual control.") end
-  s.legs,s.t,s.index,s.extra=legs,0,1,nil
-  s.initial=s.root.CFrame.Rotation
-  s.dodges=s.dodges+1
-  s.bank=0
-  say("Recalculating. Aggressively.",1)
-  return
- end
- s.wall=0
- if s.emergency or l.kind~="free" or s.t<.15 or s.t>.77 then return end
- local right=unit(flat(ahead-p),l.f):Cross(Y)
- for _,side in ipairs({1,-1}) do
-  local hit=workspace:Raycast(p,right*side*10,s.params)
-  if hit and math.abs(hit.Normal.Y)<.18 and hit.Distance>4.5 then
-   s.wall=side
-   s.wallVector=right*side*clamp(hit.Distance-5.7,-1,2)
-   break
+local function steer(s,t,dt)
+ local l=s.l
+ local frame=l.site.rotation
+ if not l.emergency then
+  local pitch=1.48*(ease(t/.13)-ease((t-.30)/.14))-1.48*ease((t-.44)/.14)
+  local roll=4*pi*s.dir*(ease((t-.09)/.31)+ease((t-.47)/.28))
+  local bank=clamp(l.bend/90,-1,1)*.68*sin(pi*clamp((t-.29)/.3,0,1))
+  local nose=CFrame.lookAt(ZERO,l.f)*CFrame.Angles(pitch,0,roll+bank)
+  if s.extra then
+   local x=s.extra
+   x.time=x.time+dt
+   local axis=({Vector3.xAxis,Y,Vector3.zAxis})[x.axis]
+   nose=nose*CFrame.fromAxisAngle(axis,x.dir*2*pi*ease(x.time/.84))
+   if x.time>=.84 then s.extra=nil end
   end
+  frame=nose:Lerp(frame,ease((t-.738)/.137))
  end
+ local blend=l.depart and ease((t*l.time-.28)/.46) or ease(t/(l.emergency and .42 or .11))
+ s.align.CFrame=s.initial:Lerp(frame*s.offset,blend)
 end
-
-local function steer(s,l,t,velocity,dt)
- local k=l.kind
- local d=l.dir
- local a=2*pi*ease(t)
- local spin=2*pi*ease((t-.08)/.78)
- local pitch,yaw,roll=0,0,0
- local dir=l.f
- if k=="rocket" then
-  pitch=1.48*sin(pi*t)
-  roll=2*d*a
- elseif k=="reentry" then
-  pitch=-1.47*ease(t/.18)*ease((1-t)/.19)
-  roll=2*d*spin
- elseif l.points then
-  local path=progress(l,t)*l.length
-  local look=math.min(11,l.length*.07)
-  local before=along(l,path-look)
-  local here=along(l,path)
-  local after=along(l,path+look)
-  dir=unit(flat(after-before),l.f)
-  local incoming=unit(flat(here-before),dir)
-  local outgoing=unit(flat(after-here),dir)
-  local turn=incoming:Cross(outgoing).Y
-  if l.circleIn and path>=l.circleIn and path<=l.circleOut then
-   local u=(path-l.circleIn)/(l.circleOut-l.circleIn)
-   local bank=ease(u/.1)*ease((1-u)/.1)
-   if k=="drift" then
-    yaw=-d*1.12*bank
-    roll=d*.16*bank
-   else
-    roll=-d*(1.13*bank+2*pi*ease((u-.32)/.45))
-    pitch=.16*sin(2*pi*u)
-   end
-  elseif k=="drift" then
-   -- Opposite lock follows actual curvature, then the car stops broadside.
-   local slide=clamp(turn*3.8,-1,1)
-   local finish=ease((t-.76)/.21)
-   yaw=slide*1.08*(1-finish)+d*1.42*finish
-   roll=-slide*.17*(1-finish)
-  elseif l.loopStart and path>=l.loopStart and path<=l.loopEnd then
-   dir=l.f
-   pitch=2*pi*(path-l.loopStart)/(l.loopEnd-l.loopStart)
-  else
-   local delta=after-before
-   pitch=math.atan2(delta.Y,flat(delta).Magnitude)*ease(t/.1)*ease((1-t)/.14)
-   roll=-clamp(turn*2,-.55,.55)
-   if l.reverse then yaw=d*pi*(1-ease(t/.34)) end
-   if l.trick then
-    local u=clamp(l.peak,.36,.66)
-    roll=roll+d*2*pi*ease((t-u+.25)/.5)
-   end
-  end
- end
- if s.extra then
-  local x=s.extra
-  x.time=x.time+dt
-  local angle=x.dir*2*pi*ease(x.time/.84)
-  if x.axis==1 then pitch=pitch+angle elseif x.axis==2 then roll=roll+angle else yaw=yaw+angle end
-  if x.time>=.84 then s.extra=nil end
- end
- s.bank=s.bank+((s.wall or 0)*1.24-s.bank)*math.min(1,dt*10)
- local goal=CFrame.lookAt(ZERO,dir)*CFrame.Angles(0,yaw,0)*CFrame.Angles(pitch,0,roll+s.bank)*s.offset
- s.align.CFrame=s.initial:Lerp(goal,ease(t/.1))
+local function support(s)
+ local site=s.l.site
+ local hit=workspace:Raycast(s.root.Position,site.n*(-s.height-2.3),s.params)
+ return hit and hit.Normal:Dot(site.n)>.85 and (hit.Position-site.point).Magnitude<5
 end
-
 local function step(dt)
  local s=ride
  if not s then return end
  local seat,root=vehicle()
  if seat~=s.seat or root~=s.root or not s.align.Parent then return stop() end
- local pos=root.Position
- local vel=root.AssemblyLinearVelocity
- local l=s.legs[s.index]
+ local p,v=root.Position,root.AssemblyLinearVelocity
+ local l=s.l
  s.t=math.min(1,s.t+dt/l.time)
  local t=s.t
- local q=sample(l,t)
- local u=math.min(1,t+.003)
- local v=u>t and (sample(l,u)-q)*(1/((u-t)*l.time)) or ZERO
- -- Retain the incoming heading as the velocity approaches zero.
- if flat(v).Magnitude>.25 then l.heading=flat(v).Unit end
  s.scan=s.scan-dt
- if s.scan<=0 and t<.97 then
+ if s.scan<=0 then
   s.scan=.12
-  scan(s,l,pos)
-  if not ride or s.legs[s.index]~=l then return end
+  if s.parked then
+   if not support(s) then return stop("Wall contact lost.") end
+  elseif t<.98 then
+   local ahead=math.min(1,t+.17/l.time)
+   local mid=(t+ahead)*.5
+   local q=sample(l,mid)
+   if sweep(l,p,q,mid,s.params) or sweep(l,q,sample(l,ahead),ahead,s.params) then
+    if s.dodges>=2 then return stop("Approach blocked. Manual control.") end
+    s.dodges=s.dodges+1
+    local alt=search(s,{Position=l.site.point,Normal=l.site.n,Instance=l.site.part},s.emergency)
+    if alt then setRoute(s,alt) say("Switching approach.") return end
+    return stop("Approach blocked. Manual control.")
+   end
+  end
  end
- if s.wall and s.wall~=0 and t<.8 then q=q+s.wallVector end
- local err=q-pos
- if err.Magnitude>100 then return stop("Unexpected architecture.") end
- steer(s,l,t,flat(v).Magnitude>.25 and v or (l.heading or l.f),dt)
- local accel=(v+err*9-vel)*16
- if l.kind~="drift" and (l.kind~="direct" or l.h>0 or s.emergency) then
-  accel=accel+Y*workspace.Gravity
- end
- local limit=s.id==3 and 2400 or 1800
- if accel.Magnitude>limit then accel=accel.Unit*limit end
+ local accel,err=control(l,t,p,v)
+ if err>100 then return stop("Flight interrupted.") end
+ steer(s,t,dt)
+ accel=accel+Y*workspace.Gravity
+ if accel.Magnitude>2200 then accel=accel.Unit*2200 end
  root:ApplyImpulse(accel*root.AssemblyMass*math.min(dt,.05))
- if t>=1 then
-  s.settle=(s.settle or 0)+dt
-  if s.index<#s.legs and err.Magnitude<9 then
-   s.initial=root.CFrame.Rotation
-   s.index=s.index+1
-   s.t,s.settle,s.wall=0,0,0
-  elseif s.index==#s.legs and err.Magnitude<6 and vel.Magnitude<13
-   and workspace:Raycast(pos,-Y*7,s.params) then
-   stop(nil,true)
-  elseif s.settle>1.6 then stop("Close enough. Probably.") end
+ if t>=1 and not s.parked then
+  s.settle=s.settle+dt
+  if err<2.6 and v.Magnitude<6 and support(s) and seat.CFrame.UpVector:Dot(l.site.n)>.84 then
+   if l.site.wall then
+    s.parked=true
+    say(l.miss and string.format("Wall parking | %.0f studs off\nC release   R land",l.miss)
+     or "Gravity is optional.\nC release   R land",5)
+   else stop(nil,true) end
+  elseif s.settle>2 then stop("Touchdown interrupted.") end
  end
 end
 
@@ -684,7 +383,7 @@ Input.InputBegan:Connect(function(input,processed)
  if processed or Input:GetFocusedTextBox() then return end
  local key=input.KeyCode
  if key==K.C then
-  if ride then stop("Fine. Walk.")
+  if ride then stop(ride.parked and "Undocked." or "Fine. Walk.")
   elseif os.clock()>=ready then begin() end
  elseif ride then
   if key==K.R then land(ride)
