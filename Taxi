@@ -319,43 +319,96 @@ local function selected()
  if tagged then return tagged.seat,tagged.jeep end
  return remembered,rememberedJeep
 end
+-- Track the last visible color under each override so untag can undo it.
+local function repaint(tag)
+ for obj,props in pairs(tag.props) do
+  if obj.Parent then
+   for key,record in pairs(props) do
+    local value=obj[key]
+    if value~=record.applied then
+     record.original=value
+     obj[key]=record.applied
+     record.applied=obj[key]
+    end
+   end
+  end
+ end
+end
+local function restore(tag,obj)
+ local props=tag.props[obj]
+ if not props then return end
+ tag.props[obj]=nil
+ if obj.Parent then
+  for key,record in pairs(props) do
+   if obj[key]==record.applied then obj[key]=record.original end
+  end
+ end
+end
 local function clearTag()
  local old=tagged
  tagged=nil
  if not old then return end
  old.added:Disconnect()
  old.removed:Disconnect()
- for part,color in pairs(old.colors) do
-  if part.Parent and part.Color==old.paint then part.Color=color end
- end
- if old.tint then old.tint:Destroy() end
+ for obj in pairs(old.props) do restore(old,obj) end
+ old.tint:Destroy()
+ old.marker:Destroy()
 end
 local function paintTag(jeep,seat)
- local tag={jeep=jeep,seat=seat,colors={},paint=Color3.fromRGB(12,13,15)}
+ local tag={jeep=jeep,seat=seat,props={},paint=Color3.fromRGB(8,9,11)}
  tagged=tag
- local function paint(part)
-  if not part:IsA("BasePart") or part.Transparency>=.5
-   or part.Material==Enum.Material.Glass or part.Material==Enum.Material.Neon then return end
-  if not tag.colors[part] then tag.colors[part]=part.Color end
-  part.Color=tag.paint
+ local function set(obj,key,value)
+  local props=tag.props[obj] or {}
+  if props[key] then return end
+  local original=obj[key]
+  obj[key]=value
+  props[key]={original=original,applied=obj[key]}
+  tag.props[obj]=props
  end
- for _,part in ipairs(jeep:GetDescendants()) do paint(part) end
+ local function paint(obj)
+  if obj:IsA("BasePart") then
+   if obj.Material==Enum.Material.Glass or obj.Material==Enum.Material.Neon then return end
+   if obj:IsA("PartOperation") then set(obj,"UsePartColor",true) end
+   set(obj,"Color",tag.paint)
+  elseif obj:IsA("Decal") or obj:IsA("Texture") then
+   set(obj,"Color3",tag.paint)
+  elseif obj:IsA("DataModelMesh") then
+   set(obj,"VertexColor",Vector3.new(.035,.035,.04))
+  elseif obj:IsA("SurfaceAppearance") then
+   set(obj,"Color",tag.paint)
+  end
+ end
+ for _,obj in ipairs(jeep:GetDescendants()) do paint(obj) end
  tag.added=jeep.DescendantAdded:Connect(paint)
- tag.removed=jeep.DescendantRemoving:Connect(function(part)
-  local color=tag.colors[part]
-  if color and part.Color==tag.paint then part.Color=color end
-  tag.colors[part]=nil
- end)
- -- Darken textured panels too, preserving shading and occlusion.
+ tag.removed=jeep.DescendantRemoving:Connect(function(obj) restore(tag,obj) end)
  local tint=Instance.new("Highlight")
  tint.Name="LocalJeepTag"
  tint.Adornee=jeep
  tint.DepthMode=Enum.HighlightDepthMode.Occluded
  tint.FillColor=Color3.fromRGB(0,0,0)
- tint.FillTransparency=.68
- tint.OutlineTransparency=1
+ tint.FillTransparency=.26
+ tint.OutlineColor=Color3.fromRGB(42,44,48)
+ tint.OutlineTransparency=.45
  tint.Parent=jeep
  tag.tint=tint
+ local marker=Instance.new("BillboardGui")
+ marker.Name="TaggedJeep"
+ marker.Adornee=seat
+ marker.StudsOffsetWorldSpace=Vector3.new(0,5.5,0)
+ marker.MaxDistance=180
+ marker.Size=UDim2.fromOffset(90,20)
+ marker.AlwaysOnTop=false
+ local text=Instance.new("TextLabel")
+ text.Size=UDim2.fromScale(1,1)
+ text.BackgroundColor3=Color3.fromRGB(13,14,16)
+ text.BorderSizePixel=0
+ text.TextColor3=Color3.fromRGB(255,210,82)
+ text.TextSize=13
+ text.Font=Enum.Font.Code
+ text.Text="TAGGED"
+ text.Parent=marker
+ marker.Parent=player:WaitForChild("PlayerGui")
+ tag.marker=marker
 end
 local function toggleTag()
  if ride then return say("Finish or cancel the trip first.") end
@@ -376,7 +429,8 @@ local function toggleTag()
  local seat=jeep:FindFirstChildWhichIsA("VehicleSeat",true) or driver or jeep:FindFirstChildWhichIsA("Seat",true)
  if not seat then return say("No driver seat found.") end
  if not driver and occupied(jeep) then return say("Jeep occupied.") end
- if driver and driver~=seat then return say("Use the driver seat to tag.") end
+ if driver and driver~=seat and not driver:IsA("VehicleSeat") and seat:IsA("VehicleSeat") then return say("Use the driver seat to tag.") end
+ if driver then seat=driver end
  clearTag()
  paintTag(jeep,seat)
  feedback,reconnect,interrupted,refresh=nil,nil,false,0
@@ -770,6 +824,7 @@ local function updateLink(dt)
  refresh=refresh-dt
  if refresh>0 then return end
  refresh=.25
+ if tagged then repaint(tagged) end
  local ch=player.Character
  local person=ch and ch:FindFirstChild("HumanoidRootPart")
  local hum=ch and ch:FindFirstChildOfClass("Humanoid")
