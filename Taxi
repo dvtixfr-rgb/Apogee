@@ -1,6 +1,6 @@
 -- Meter's Running | one LocalScript in StarterPlayerScripts
 -- A/D: dash. W: thruster. V: hover.
--- B: valet to cursor. C: recall last empty Jeep. Q: start or cancel NASA. R: emergency landing. F: extra aerial trick.
+-- Z: tag or untag a Jeep. B: valet to cursor. C: recall last empty Jeep. Q: start or cancel NASA. R: emergency landing. F: extra aerial trick.
 local Players = game:GetService("Players")
 local Input = game:GetService("UserInputService")
 local Run = game:GetService("RunService")
@@ -313,8 +313,77 @@ local function occupied(jeep)
  end
  return false
 end
+-- A tag takes precedence over the last driver seat. Keep tracking both.
+local tagged
+local function selected()
+ if tagged then return tagged.seat,tagged.jeep end
+ return remembered,rememberedJeep
+end
+local function clearTag()
+ local old=tagged
+ tagged=nil
+ if not old then return end
+ old.added:Disconnect()
+ old.removed:Disconnect()
+ for part,color in pairs(old.colors) do
+  if part.Parent and part.Color==old.paint then part.Color=color end
+ end
+ if old.tint then old.tint:Destroy() end
+end
+local function paintTag(jeep,seat)
+ local tag={jeep=jeep,seat=seat,colors={},paint=Color3.fromRGB(12,13,15)}
+ tagged=tag
+ local function paint(part)
+  if not part:IsA("BasePart") or part.Transparency>=.5
+   or part.Material==Enum.Material.Glass or part.Material==Enum.Material.Neon then return end
+  if not tag.colors[part] then tag.colors[part]=part.Color end
+  part.Color=tag.paint
+ end
+ for _,part in ipairs(jeep:GetDescendants()) do paint(part) end
+ tag.added=jeep.DescendantAdded:Connect(paint)
+ tag.removed=jeep.DescendantRemoving:Connect(function(part)
+  local color=tag.colors[part]
+  if color and part.Color==tag.paint then part.Color=color end
+  tag.colors[part]=nil
+ end)
+ -- Darken textured panels too, preserving shading and occlusion.
+ local tint=Instance.new("Highlight")
+ tint.Name="LocalJeepTag"
+ tint.Adornee=jeep
+ tint.DepthMode=Enum.HighlightDepthMode.Occluded
+ tint.FillColor=Color3.fromRGB(0,0,0)
+ tint.FillTransparency=.68
+ tint.OutlineTransparency=1
+ tint.Parent=jeep
+ tag.tint=tint
+end
+local function toggleTag()
+ if ride then return say("Finish or cancel the trip first.") end
+ local driver,_,jeep=vehicle()
+ if not jeep then
+  local params=RaycastParams.new()
+  params.FilterType=Enum.RaycastFilterType.Exclude
+  params.FilterDescendantsInstances={player.Character}
+  local hit=target(params)
+  jeep=hit and hit.Instance:FindFirstAncestor("Jeep")
+ end
+ if tagged and (jeep==tagged.jeep or (not jeep and not tagged.jeep:IsDescendantOf(workspace))) then
+  clearTag()
+  feedback,reconnect,interrupted,refresh=nil,nil,false,0
+  return say("Tag removed. Using last Jeep.")
+ end
+ if not jeep or not jeep:IsA("Model") then return say("Aim at a Jeep, then press Z.") end
+ local seat=jeep:FindFirstChildWhichIsA("VehicleSeat",true) or driver or jeep:FindFirstChildWhichIsA("Seat",true)
+ if not seat then return say("No driver seat found.") end
+ if not driver and occupied(jeep) then return say("Jeep occupied.") end
+ if driver and driver~=seat then return say("Use the driver seat to tag.") end
+ clearTag()
+ paintTag(jeep,seat)
+ feedback,reconnect,interrupted,refresh=nil,nil,false,0
+ say("Jeep tagged  |  Z again to clear")
+end
 local function available()
- local jeep,seat=rememberedJeep,remembered
+ local seat,jeep=selected()
  if not jeep or not seat or not jeep:IsDescendantOf(workspace)
   or not seat:IsDescendantOf(jeep) or jeep.Name~="Jeep" then return nil,"UNAVAILABLE" end
  if occupied(jeep) then return nil,"OCCUPIED" end
@@ -360,7 +429,7 @@ local function summon(valet)
  local person=ch and ch:FindFirstChild("HumanoidRootPart")
  if not hum or not person or hum.Health<=0 then return end
  if hum.SeatPart then return say("Step out first. Q for NASA.") end
- local seat,jeep=remembered,rememberedJeep
+ local seat,jeep=selected()
  local root,reason=available()
  if not root then return say(reason=="OCCUPIED" and "Jeep occupied." or "Previous Jeep unavailable.") end
  local range=(person.Position-root.Position).Magnitude
@@ -704,7 +773,7 @@ local function updateLink(dt)
  local ch=player.Character
  local person=ch and ch:FindFirstChild("HumanoidRootPart")
  local hum=ch and ch:FindFirstChildOfClass("Humanoid")
- if not remembered or not person or not hum or hum.Health<=0 then
+ if not selected() or not person or not hum or hum.Health<=0 then
   badge.Visible=false
   return
  end
@@ -741,12 +810,13 @@ local function updateLink(dt)
   else note=feedback or "IDLE" end
   note=string.format("%s  %d st",note,math.floor(distance+.5))
  end
- badge.Text="JEEP  "..note
+ badge.Text=(tagged and "TAG  " or "JEEP  ")..note
  badge.Visible=true
 end
 Input.InputBegan:Connect(function(input,processed)
  if processed or Input:GetFocusedTextBox() then return end
  local key=input.KeyCode
+ if key==K.Z then toggleTag() return end
  if key==K.C or key==K.B then
   reconnect=nil
   interrupted=false
@@ -803,10 +873,10 @@ player.CharacterRemoving:Connect(function()
  reset()
 end)
 player.CharacterAdded:Connect(function()
- if remembered then
+ if selected() then
   reconnect={untilTime=os.clock()+6,resume=interrupted}
   refresh=0
  end
  interrupted=false
 end)
-if typeof(script)=='Instance' then script.Destroying:Connect(function() reset() gui:Destroy() end) end
+if typeof(script)=='Instance' then script.Destroying:Connect(function() reset() clearTag() gui:Destroy() end) end
