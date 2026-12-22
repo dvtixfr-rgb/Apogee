@@ -1,4 +1,5 @@
 -- Meter's Running | one LocalScript in StarterPlayerScripts
+-- A/D: dash. W: thruster. Q: gravity lock. V: hover.
 -- C: start or cancel. R: emergency landing. F: extra aerial trick.
 local Players = game:GetService("Players")
 local Input = game:GetService("UserInputService")
@@ -379,21 +380,226 @@ local function step(dt)
 end
 
 local K=Enum.KeyCode
+-- Manual assist only runs while seated in this Jeep. Native steering keeps yaw control.
+local manual
+local function releaseMount(m)
+ if m.align then m.align:Destroy() m.align=nil end
+ if m.att then m.att:Destroy() m.att=nil end
+ m.mode=nil
+end
+local function clearManual()
+ if manual then releaseMount(manual) manual=nil end
+end
+local function plane(v,n) return v-n*v:Dot(n) end
+local function spring(gap,normalSpeed,stiffness,damping)
+ return clamp(gap*stiffness-normalSpeed*damping,-750,750)
+end
+local function manualState()
+ local seat,root,jeep,ch=vehicle()
+ if manual and (seat~=manual.seat or root~=manual.root) then clearManual() end
+ if not seat then return end
+ if not manual then
+  local params=RaycastParams.new()
+  params.FilterType=Enum.RaycastFilterType.Exclude
+  params.FilterDescendantsInstances={jeep,ch}
+  params.RespectCanCollide=true
+  manual={root=root,seat=seat,params=params,clock=0,dashReady=0,jumpReady=0,
+   up=Y,clearance=RIDE_HEIGHT,offset=seat.CFrame.Rotation:ToObjectSpace(root.CFrame.Rotation)}
+ end
+ return manual
+end
+local function probe(m,direction,range)
+ return workspace:Raycast(m.root.Position,direction*range,m.params)
+end
+local function mount(m,mode,n)
+ releaseMount(m)
+ m.mode,m.up,m.lost,m.corner=mode,n,0,nil
+ m.att=Instance.new("Attachment")
+ m.att.Name="JeepAssist"
+ m.att.Parent=m.root
+ local align=Instance.new("AlignOrientation")
+ align.Mode=Enum.OrientationAlignmentMode.OneAttachment
+ align.Attachment0=m.att
+ align.RigidityEnabled=false
+ align.Responsiveness=38
+ align.MaxAngularVelocity=13
+ align.MaxTorque=m.root.AssemblyMass*40000
+ align.CFrame=m.root.CFrame.Rotation
+ align.Parent=m.root
+ m.align=align
+end
+local function toggle(m,mode)
+ if m.mode==mode then
+  releaseMount(m)
+  say(mode.." off",1)
+  return
+ end
+ local n=Y
+ if mode=="Gravity lock" then
+  local cf=m.seat.CFrame
+  local hit=probe(m,-cf.UpVector,14)
+  for _,dir in ipairs({cf.LookVector,cf.RightVector,-cf.RightVector,Y,-Y}) do
+   local v=probe(m,dir,12)
+   if v and (not hit or v.Distance<hit.Distance) then hit=v end
+  end
+  if not hit then return say("Move closer to a surface.") end
+  n=hit.Normal
+  m.clearance=clamp(hit.Distance,3,4)
+  m.turnAt=m.clock
+ else
+  m.level=m.root.Position.Y
+  m.resume=0
+ end
+ m.burn=nil
+ mount(m,mode,n)
+ say(mode.." on",1.3)
+end
+local function dash(m,dir)
+ if m.clock<m.dashReady then return end
+ local up=m.mode and m.up or Y
+ local right=unit(plane(m.seat.CFrame.RightVector,up),m.seat.CFrame.RightVector)
+ m.axis=right*dir
+ m.sideSpeed=m.root.AssemblyLinearVelocity:Dot(m.axis)
+ m.dashStart=m.clock
+ m.dashReady=m.clock+.55
+end
+local function jump(m)
+ if m.clock<m.jumpReady or m.burn then return end
+ local n=m.mode=="Gravity lock" and m.up or Y
+ if not m.mode and not probe(m,-Y,7) then return end
+ if m.mode=="Gravity lock" then releaseMount(m) end
+ m.axis=nil
+ m.burn=m.clock+.67
+ m.jet=n
+ m.jumpReady=m.clock+.95
+ local v=m.root.AssemblyLinearVelocity:Dot(n)
+ m.root:ApplyImpulse(n*clamp(55-v,0,140)*m.root.AssemblyMass)
+ if m.mode=="Hover" then m.resume=m.clock+.42 end
+end
+local function gravity(m,dt,p,v)
+ local n=m.up
+ local forward=unit(plane(m.seat.CFrame.LookVector,n),n:Cross(m.seat.CFrame.RightVector))
+ local tangent=plane(v,n)
+ local travel=unit(tangent,forward)
+ local hit=probe(m,-n,14)
+ -- Transfer momentum around an inside corner, e.g. floor -> wall -> ceiling.
+ if m.clock>=m.turnAt and tangent.Magnitude>4 then
+  local front=probe(m,travel,clamp(6+tangent.Magnitude*.09,7,18))
+  if front and math.abs(front.Normal:Dot(n))<.48 and front.Normal:Dot(travel)<-.68 then
+   local newUp=front.Normal
+   local climb=unit(plane(n,newUp),forward)
+   local desired=climb*math.min(115,tangent.Magnitude)
+   m.root:ApplyImpulse((desired-v)*m.root.AssemblyMass)
+   v=desired
+   n=newUp
+   m.up=n
+   m.axis=nil
+   m.turnAt=m.clock+.32
+   m.corner=climb
+   hit=probe(m,-n,22)
+  end
+ end
+ if not hit then
+  m.lost=m.lost+dt
+  if m.lost>.17 then releaseMount(m) say("Gravity lock released.",1) end
+  return ZERO
+ end
+ m.lost=0
+ if hit.Normal:Dot(n)>.7 then n=hit.Normal m.up=n end
+ local a=spring(m.clearance-hit.Distance,v:Dot(n),135,22)
+ return Y*workspace.Gravity+n*a
+end
+local function manualStep(dt)
+ if not manual then return end
+ local m=manualState()
+ if not m then return end
+ m.clock=m.clock+dt
+ local root=m.root
+ local v,p=root.AssemblyLinearVelocity,root.Position
+ local acc=ZERO
+ if m.burn and (m.clock>=m.burn or Input:GetFocusedTextBox() or not Input:IsKeyDown(K.W)) then m.burn=nil end
+ if m.burn then
+  acc=m.jet*(165+workspace.Gravity*math.max(0,m.jet.Y))
+  if m.mode=="Hover" then m.resume=m.clock+.36 end
+ elseif m.mode=="Hover" and m.clock>=m.resume then
+  local floor=probe(m,-Y,1800)
+  if floor then
+   local targetY=floor.Position.Y+10
+   local change=clamp(targetY-m.level,-42*dt,68*dt)
+   m.level=m.level+change
+  end
+  acc=Y*(workspace.Gravity+spring(m.level-p.Y,v.Y,55,14))
+ elseif m.mode=="Gravity lock" then
+  acc=gravity(m,dt,p,v)
+ end
+ if m.align then
+  local up=m.up
+  local cf=m.seat.CFrame
+  local forward=unit(plane(cf.LookVector,up),unit(up:Cross(cf.RightVector),Vector3.zAxis))
+  if m.mode=="Gravity lock" and m.corner and m.clock<m.turnAt then forward=m.corner end
+  -- Only align the up axis outside a corner so the Jeep can still turn.
+  local turning=m.mode=="Gravity lock" and m.corner~=nil and m.clock<m.turnAt
+  if turning then
+   m.align.PrimaryAxisOnly=false
+   m.att.CFrame=CFrame.identity
+   m.align.CFrame=CFrame.lookAt(ZERO,forward,up)*m.offset
+  else
+   m.att.CFrame=m.offset:Inverse()*CFrame.Angles(0,0,pi/2)
+   m.align.PrimaryAxisOnly=true
+   m.align.CFrame=CFrame.fromMatrix(ZERO,up,forward)
+  end
+ end
+ if m.axis then
+  local t=m.clock-m.dashStart
+  local desired=m.sideSpeed+(t<.155 and 108 or 0)
+  local diff=desired-root.AssemblyLinearVelocity:Dot(m.axis)
+  acc=acc+m.axis*clamp(diff*35,-2100,2100)
+  if t>=.31 then m.axis=nil end
+ end
+ if acc.Magnitude>.001 then root:ApplyImpulse(acc*root.AssemblyMass*math.min(dt,.05)) end
+end
+
 Input.InputBegan:Connect(function(input,processed)
  if processed or Input:GetFocusedTextBox() then return end
  local key=input.KeyCode
  if key==K.C then
   if ride then stop(ride.parked and "Undocked." or "Fine. Walk.")
-  elseif os.clock()>=ready then begin() end
- elseif ride then
-  if key==K.R then land(ride)
-  elseif key==K.F then trick(ride) end
+  elseif os.clock()>=ready then
+   begin()
+   if ride then clearManual() end
+  end
+  return
  end
+ if ride then
+  if key==K.R then land(ride)
+  elseif key==K.F then trick(ride)
+  elseif ride.parked and key==K.Q then
+   local m=manualState()
+   if m then
+    local n,h=ride.l.site.n,ride.height
+    stop()
+    m.clearance,m.turnAt=h,m.clock
+    mount(m,"Gravity lock",n)
+    say("Gravity lock on",1)
+   end
+  end
+  return
+ end
+ if key~=K.A and key~=K.D and key~=K.W and key~=K.Q and key~=K.V then return end
+ local m=manualState()
+ if not m then return end
+ if key==K.A or key==K.D then dash(m,key==K.A and -1 or 1)
+ elseif key==K.W then jump(m)
+ elseif key==K.V then toggle(m,"Hover")
+ elseif key==K.Q then toggle(m,"Gravity lock") end
+end)
+Input.InputEnded:Connect(function(input)
+ if input.KeyCode==K.W and manual then manual.burn=nil end
 end)
 Run.PreSimulation:Connect(function(dt)
- if ride then step(dt) end
+ if ride then step(dt) else manualStep(dt) end
 end)
-local function reset() stop() end
+local function reset() clearManual() stop() end
 Input.WindowFocusReleased:Connect(reset)
 player.CharacterRemoving:Connect(reset)
 if typeof(script)=='Instance' then script.Destroying:Connect(function() reset() gui:Destroy() end) end
