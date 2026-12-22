@@ -1,4 +1,5 @@
 -- Jeep / Hold N to steer the empty tagged Jeep toward the cursor. J: toggle tagged Jeep camera. Right-click: face the road ahead. All assists require a seated Z tag.
+-- While holding N: F thruster, V hover.
 -- A/D: dash. W: thruster. V: hover.
 -- P: sky park. C: tap pickup / hold follow / double-tap express.
 -- Z: tag or untag a Jeep. B: valet to cursor. C: recall tagged Jeep. Q: start or cancel NASA. R: emergency landing. F: extra aerial trick.
@@ -900,7 +901,7 @@ local function startRC()
  params.FilterType=Enum.RaycastFilterType.Exclude
  params.FilterDescendantsInstances={jeep,ch}
  params.RespectCanCollide=true
- local s={rc=true,seat=seat,jeep=jeep,hum=hum,root=root,params=params,
+ local s={rc=true,clock=0,jumpReady=0,resume=0,seat=seat,jeep=jeep,hum=hum,root=root,params=params,
   initial=root.CFrame.Rotation,heading=unit(flat(seat.CFrame.LookVector),-Vector3.zAxis),
   offset=seat.CFrame.Rotation:ToObjectSpace(root.CFrame.Rotation)}
  engage(s)
@@ -930,6 +931,33 @@ local function rcOffset(s,p,dt)
  end
  if s.lastPoint then return flat(s.lastPoint-p) end
 end
+local function vertical(m,dt,hovering,key)
+ m.clock=m.clock+dt
+ local root=m.root
+ local v,p=root.AssemblyLinearVelocity,root.Position
+ local acc=ZERO
+ if m.burn and (m.clock>=m.burn or Input:GetFocusedTextBox() or not Input:IsKeyDown(key)) then m.burn=nil end
+ if m.burn then
+  acc=Y*(165+workspace.Gravity)
+  m.resume=m.clock+.36
+ elseif hovering and m.clock>=m.resume then
+  local floor=workspace:Raycast(p,-Y*1800,m.params)
+  if floor then
+   local y=floor.Position.Y+10
+   m.level=m.level+clamp(y-m.level,-42*dt,68*dt)
+  end
+  acc=Y*(workspace.Gravity+clamp((m.level-p.Y)*53-v.Y*14,-600,780))
+ elseif not hovering and m.landing and v.Y<0 then
+  local floor=workspace:Raycast(p,-Y*45,m.params)
+  if floor then
+   local gap=math.max(0,floor.Distance-RIDE_HEIGHT)
+   local descent=math.sqrt(2*350*gap+25)
+   if -v.Y>descent then acc=Y*(workspace.Gravity+clamp((-v.Y-descent)*22,0,800)) end
+   if gap<.7 and v.Y> -12 then m.landing=false end
+  end
+ end
+ return acc
+end
 local function driveRC(s,dt)
  local root=available()
  if root~=s.root or s.hum.Health<=0 or s.hum.SeatPart or not s.hum.Parent
@@ -938,8 +966,10 @@ local function driveRC(s,dt)
  end
  local p=root.Position
  local floor=workspace:Raycast(p,-Y*8,s.params)
- if not floor or floor.Normal.Y<.58 then return end
- local normal=floor.Normal
+ local lift=vertical(s,dt,s.hover,Enum.KeyCode.F)
+ local grounded=floor and floor.Normal.Y>=.58
+ if not grounded and not (s.hover or s.burn or s.landing) then return end
+ local normal=grounded and not s.hover and floor.Normal or Y
  local v=flat(root.AssemblyLinearVelocity)
  local delta=rcOffset(s,p,dt)
  local speed=0
@@ -969,7 +999,7 @@ local function driveRC(s,dt)
  local accel=(s.heading*speed-v)*12
  local cap=speed<v.Magnitude and 470 or 320
  if accel.Magnitude>cap then accel=accel.Unit*cap end
- root:ApplyImpulse(accel*root.AssemblyMass*math.min(dt,.05))
+ root:ApplyImpulse((accel+lift)*root.AssemblyMass*math.min(dt,.05))
 end
 
 local function step(dt)
@@ -1088,7 +1118,7 @@ local function dash(m,dir)
 end
 local function jump(m)
  if m.clock<m.jumpReady or m.burn then return end
- if not m.align and not workspace:Raycast(m.root.Position,-Y*7,m.params) then return end
+ if (not m.align or (m.rc and not m.hover)) and not workspace:Raycast(m.root.Position,-Y*7,m.params) then return end
  m.burn=m.clock+.67
  m.jumpReady=m.clock+.95
  m.landing=true
@@ -1131,30 +1161,9 @@ local function hoverDrive(m,dt,p,v)
  return force.Magnitude>cap and force.Unit*cap or force
 end
 local function manualStep(m,dt)
- m.clock=m.clock+dt
  local root=m.root
  local v,p=root.AssemblyLinearVelocity,root.Position
- local acc=ZERO
- if m.burn and (m.clock>=m.burn or Input:GetFocusedTextBox() or not Input:IsKeyDown(K.W)) then m.burn=nil end
- if m.burn then
-  acc=Y*(165+workspace.Gravity)
-  m.resume=m.clock+.36
- elseif m.align and m.clock>=m.resume then
-  local floor=workspace:Raycast(p,-Y*1800,m.params)
-  if floor then
-   local y=floor.Position.Y+10
-   m.level=m.level+clamp(y-m.level,-42*dt,68*dt)
-  end
-  acc=Y*(workspace.Gravity+clamp((m.level-p.Y)*53-v.Y*14,-600,780))
- elseif not m.align and m.landing and v.Y<0 then
-  local floor=workspace:Raycast(p,-Y*45,m.params)
-  if floor then
-   local gap=math.max(0,floor.Distance-RIDE_HEIGHT)
-   local descent=math.sqrt(2*350*gap+25)
-   if -v.Y>descent then acc=Y*(workspace.Gravity+clamp((-v.Y-descent)*22,0,800)) end
-   if gap<.7 and v.Y> -12 then m.landing=false end
-  end
- end
+ local acc=vertical(m,dt,m.align,K.W)
  if m.align then acc=acc+hoverDrive(m,dt,p,v) end
  if m.axis then
   local t=m.clock-m.dashStart
@@ -1200,7 +1209,7 @@ local function updateLink(dt)
  end
  if root then
   local distance=(person.Position-root.Position).Magnitude
-  if ride and ride.rc then note=view and "RC CAM" or "RC"
+  if ride and ride.rc then note=ride.burn and "RC BOOST" or ride.hover and "RC HOVER" or view and "RC CAM" or "RC"
   elseif ride and ride.recall then
    local mode=ride.valet and "VALET" or ride.follow and "FOLLOW" or ride.emergencyCall and "EXPRESS" or "RECALL"
    if ride.responding then note=mode.." / MOVING"
@@ -1272,7 +1281,22 @@ Input.InputBegan:Connect(function(input,processed)
   return
  end
  if key==K.N then clearGesture() startRC() return end
- if ride and ride.rc then return end
+ if ride and ride.rc then
+  local s=ride
+  if key==K.F or key==K.V then
+   if available()~=s.root or s.hum.SeatPart or s.hum.Health<=0 then return stop() end
+   if key==K.F then
+    jump(s)
+   else
+    s.hover=not s.hover
+    s.level=s.root.Position.Y
+    s.landing=true
+    say(s.hover and "RC hover on" or "RC hover off",1)
+   end
+   refresh=0
+  end
+  return
+ end
  if key==K.Z then
   clearGesture()
   toggleTag()
@@ -1314,6 +1338,7 @@ Input.InputBegan:Connect(function(input,processed)
  elseif input.UserInputType==Enum.UserInputType.MouseButton1 then m.steering=true end
 end)
 Input.InputEnded:Connect(function(input)
+ if input.KeyCode==K.F and ride and ride.rc then ride.burn=nil return end
  if input.KeyCode==K.N and ride and ride.rc then stop() refresh=0 return end
  if input.KeyCode==K.C then callUp(os.clock()) return end
  if not manual then return end
