@@ -1,4 +1,4 @@
--- Jeep / Hold N to steer the empty tagged Jeep toward the cursor. All assists require a seated Z tag.
+-- Jeep / Hold N to steer the empty tagged Jeep toward the cursor. J: toggle RC chase camera. All assists require a seated Z tag.
 -- A/D: dash. W: thruster. V: hover.
 -- P: sky park. C: tap pickup / hold follow / double-tap express.
 -- Z: tag or untag a Jeep. B: valet to cursor. C: recall tagged Jeep. Q: start or cancel NASA. R: emergency landing. F: extra aerial trick.
@@ -261,12 +261,49 @@ local disarmed=false
 local reconnect,interrupted,feedback
 local refresh=0
 local ready=0
+local function releaseView(s)
+ local view=s.view
+ if not view then return end
+ s.view=nil
+ if view.connection then view.connection:Disconnect() end
+ local cam=view.camera
+ if cam==workspace.CurrentCamera and cam.CameraType==Enum.CameraType.Scriptable then
+  cam.CFrame=view.frame
+  cam.Focus=view.focus
+  cam.CameraType=view.kind
+ end
+end
+local function toggleView(s)
+ if s.view then releaseView(s) return end
+ local cam=workspace.CurrentCamera
+ if not cam then return end
+ local view={camera=cam,frame=cam.CFrame,focus=cam.Focus,kind=cam.CameraType}
+ s.view=view
+ cam.CameraType=Enum.CameraType.Scriptable
+ local function update()
+  if ride~=s or not s.root.Parent or cam~=workspace.CurrentCamera
+   or cam.CameraType~=Enum.CameraType.Scriptable then
+   releaseView(s)
+   return
+  end
+  local center=s.root.Position+Y*2
+  local arm=Y*10-s.heading*21
+  local hit=workspace:Raycast(center,arm,s.params)
+  if hit then arm=arm.Unit*math.max(.5,hit.Distance-1) end
+  local aim=center+s.heading*7
+  cam.CFrame=CFrame.lookAt(center+arm,aim)
+  cam.Focus=CFrame.new(aim)
+ end
+ view.connection=Run.PreRender:Connect(update)
+ update()
+end
 local function stop(message,arrived)
  local s=ride
  ride=nil
  stamp=stamp+1
  status.Visible=false
  if s then
+  releaseView(s)
   if s.rc and s.root.Parent and not s.root.Anchored and s.seat.AssemblyRootPart==s.root
    and s.root:IsDescendantOf(s.jeep) and not occupied(s.jeep) then
    s.root:ApplyImpulse(-flat(s.root.AssemblyLinearVelocity)*s.root.AssemblyMass)
@@ -1125,7 +1162,7 @@ local function updateLink(dt)
  end
  if root then
   local distance=(person.Position-root.Position).Magnitude
-  if ride and ride.rc then note="RC"
+  if ride and ride.rc then note=ride.view and "RC CAM" or "RC"
   elseif ride and ride.recall then
    local mode=ride.valet and "VALET" or ride.follow and "FOLLOW" or ride.emergencyCall and "EXPRESS" or "RECALL"
    if ride.responding then note=mode.." / MOVING"
@@ -1192,7 +1229,10 @@ Input.InputBegan:Connect(function(input,processed)
  if processed or Input:GetFocusedTextBox() then return end
  local key=input.KeyCode
  if key==K.N then clearGesture() startRC() return end
- if ride and ride.rc then return end
+ if ride and ride.rc then
+  if key==K.J then toggleView(ride) end
+  return
+ end
  if key==K.Z then
   clearGesture()
   toggleTag()
