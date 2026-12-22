@@ -1327,11 +1327,17 @@ Input.InputBegan:Connect(function(input,processed)
  local key=input.KeyCode
  if key==K.M then menuOpen(not console.Visible) return end
  if key==K.L then locating=true return end
+ if key==K.Z then
+  clearGesture()
+  toggleTag()
+  if not vehicle() then clearManual() end
+  present()
+  return
+ end
  if console.Visible then return end
  if key==K.C then callDown(os.clock()) return end
- if key==K.P or key==K.Z or key==K.B or key==K.Q then clearGesture() end
+ if key==K.P or key==K.B or key==K.Q then clearGesture() end
  if key==K.P then reconnect=nil interrupted=false skyPark() return end
- if key==K.Z then toggleTag() if not vehicle() then clearManual() end return end
  if key==K.B then
   reconnect=nil
   interrupted=false
