@@ -18,15 +18,21 @@ local BOX = Vector3.new(9,5,11) -- tune for chassis width, height, length
 -- One continuous flight. The final segment approaches along the surface normal.
 local function flight(a,site,heading,height,bend,emergency)
  local b=site.pos
- local endPoint=b+site.n*(site.wall and 28 or 16)
+ local range=(b-a).Magnitude
+ local low=height<200 and not emergency
+ local gap=site.wall and clamp(range*.18,5,28) or 0
+ local endPoint=b+site.n*(low and gap or (site.wall and 28 or 16))
  local f=unit(flat(endPoint-a),heading)
  local dist=flat(endPoint-a).Magnitude
  local peak=math.max(a.Y,endPoint.Y)+height
  local time=math.max(3.6,(peak-a.Y)/260,(peak-endPoint.Y)/260,dist/225,math.sqrt(dist/100))
- if height>0 then time=math.max(time,5.6+height/340) end
- if emergency then time=math.max(.9,(a-b).Magnitude/185,math.sqrt((a-b).Magnitude/95)) end
+ if low then
+  local travel=math.min(range,30)/40+clamp(range-30,0,70)/105+math.max(range-100,0)/185
+  time=math.max(.66,travel,math.sqrt(height/25),site.wall and 1.8 or 0)
+ elseif emergency then time=math.max(.9,range/185,math.sqrt(range/95))
+ else time=math.max(time,3.75+height/193) end
  return {a=a,b=b,site=site,f=f,side=f:Cross(Y),height=height,bend=bend,
-  entry=endPoint,peak=peak,time=time,emergency=emergency}
+  low=low,entry=endPoint,peak=peak,time=time,emergency=emergency}
 end
 local function sample(l,t)
  t=clamp(t,0,1)
@@ -38,6 +44,15 @@ local function sample(l,t)
    return step:Lerp(l.b,ease((t-split)/(1-split)))
   end
   return l.a:Lerp(l.b,ease(t))
+ end
+ if l.low then
+  local split=l.site.wall and .76 or 1
+  if t>=split then
+   if split==1 then return l.b end
+   return l.entry:Lerp(l.b,ease((t-split)/(1-split)))
+  end
+  local u=t/split
+  return l.a:Lerp(l.entry,ease(u))+(Y*l.height+l.side*l.bend)*sin(pi*u)^2
  end
  if t>=.88 then return l.entry:Lerp(l.b,ease((t-.88)/.12)) end
  local u=t/.88
@@ -69,10 +84,10 @@ local function sweep(l,p,q,t,params)
  if l.depart and t*l.time<=.62 then
   frame=CFrame.new(p)*l.departRot
   size=Vector3.new(9,4.4,11)
- elseif t>=.88 and not l.emergency then
+ elseif t>=(l.low and .76 or .88) and not l.emergency then
   frame=CFrame.new(p)*l.site.rotation
   size=Vector3.new(9,4.4,11)
- elseif t>.08 and t<.83 and not l.emergency then
+ elseif t>.08 and t<.83 and not l.emergency and not l.low then
   size=Vector3.new(11,10,11)
  end
  return workspace:Blockcast(frame,size,delta,params)~=nil
@@ -122,10 +137,18 @@ local function route(s,site,emergency,quick)
   return
  end
  local dir=s.dir
- local heights=quick and {715,100} or {715,465,230,85,24}
+ local range=(site.pos-p).Magnitude
+ local heights
+ if range<=30 then heights={0,7,18,42,100}
+ elseif range<=100 then heights={0,10,26,60,125}
+ elseif range<=250 then heights={10,24,48,90,165}
+ elseif range<=500 then heights={clamp(range*.21,52,105),150,230,32}
+ elseif range<=900 then heights={230+(range-500)*.55,180,80}
+ else heights={715,465,230,85} end
  for _,height in ipairs(heights) do
   local bend=math.min(height*.15,math.max(22,flat(site.pos-p).Magnitude*.14))
-  for _,side in ipairs(quick and {0} or {dir,-dir,0}) do
+  if height==0 then bend=range<=30 and 0 or range*.13 end
+  for _,side in ipairs((quick or bend==0) and {0} or {dir,-dir,0}) do
    local l=flight(p,site,s.forward,height,side*bend,false)
    if clear(l,s.params) then return l end
   end
@@ -312,19 +335,24 @@ end
 local function steer(s,t,dt)
  local l=s.l
  local frame=l.site.rotation
- if not l.emergency then
+ if l.low then
+  local slip=clamp(l.bend/15,-1,1)*sin(2*pi*t)
+  local pitch=math.min(.85,l.height/85)*sin(2*pi*t)
+  local nose=CFrame.lookAt(ZERO,l.f)*CFrame.Angles(pitch,-slip*.56,-slip*.24)
+  frame=nose:Lerp(frame,ease((t-.5)/.24))
+ elseif not l.emergency then
   local pitch=1.48*(ease(t/.13)-ease((t-.30)/.14))-1.48*ease((t-.44)/.14)
   local roll=4*pi*s.dir*(ease((t-.09)/.31)+ease((t-.47)/.28))
   local bank=clamp(l.bend/90,-1,1)*.68*sin(pi*clamp((t-.29)/.3,0,1))
   local nose=CFrame.lookAt(ZERO,l.f)*CFrame.Angles(pitch,0,roll+bank)
-  if s.extra then
-   local x=s.extra
-   x.time=x.time+dt
-   local axis=({Vector3.xAxis,Y,Vector3.zAxis})[x.axis]
-   nose=nose*CFrame.fromAxisAngle(axis,x.dir*2*pi*ease(x.time/.84))
-   if x.time>=.84 then s.extra=nil end
-  end
   frame=nose:Lerp(frame,ease((t-.738)/.137))
+ end
+ if s.extra then
+  local x=s.extra
+  x.time=x.time+dt
+  local axis=({Vector3.xAxis,Y,Vector3.zAxis})[x.axis]
+  frame=frame*CFrame.fromAxisAngle(axis,x.dir*2*pi*ease(x.time/.84))
+  if x.time>=.84 then s.extra=nil end
  end
  local blend=l.depart and ease((t*l.time-.28)/.46) or ease(t/(l.emergency and .42 or .11))
  s.align.CFrame=s.initial:Lerp(frame*s.offset,blend)
@@ -386,6 +414,10 @@ local function releaseMount(m)
  if m.align then m.align:Destroy() m.align=nil end
  if m.att then m.att:Destroy() m.att=nil end
  m.mode=nil
+ m.pull=nil
+ m.goal=nil
+ m.driving=false
+ m.follow=false
 end
 local function clearManual()
  if manual then releaseMount(manual) manual=nil end
@@ -414,6 +446,9 @@ end
 local function mount(m,mode,n)
  releaseMount(m)
  m.mode,m.up,m.lost,m.corner=mode,n,0,nil
+ m.heading=unit(plane(m.seat.CFrame.LookVector,n),unit(plane(Y,n),-Vector3.zAxis))
+ m.follow=m.cruise or false
+ m.driving=m.follow or plane(m.root.AssemblyLinearVelocity,n).Magnitude>6
  m.att=Instance.new("Attachment")
  m.att.Name="JeepAssist"
  m.att.Parent=m.root
@@ -428,7 +463,30 @@ local function mount(m,mode,n)
  align.Parent=m.root
  m.align=align
 end
+local function latch(m,hit)
+ local n=hit.Normal
+ local goal=hit.Position+n*RIDE_HEIGHT
+ local delta=goal-m.root.Position
+ if delta.Magnitude>120 or delta:Dot(n)>1 then return false end
+ local obstruction=workspace:Raycast(m.root.Position,delta,m.params)
+ if obstruction and obstruction.Distance<delta.Magnitude-1 then return false end
+ m.burn,m.axis=nil,nil
+ mount(m,"Gravity lock",n)
+ m.clearance=RIDE_HEIGHT
+ m.pull=goal
+ m.timeout=m.clock+2.4
+ m.turnAt=m.clock+.25
+ m.driving=false
+ m.heading=unit(plane(Y,n),unit(plane(m.seat.CFrame.LookVector,n),-Vector3.zAxis))
+ say("Gravity lock / attaching",1)
+ return true
+end
 local function toggle(m,mode)
+ if mode=="Gravity lock" and m.mode~=mode then
+  local hit=target(m.params)
+  if hit and hit.Normal.Y<.55 and (not m.mode or m.mode~=mode or hit.Normal:Dot(m.up)<.5)
+   and latch(m,hit) then return end
+ end
  if m.mode==mode then
   releaseMount(m)
   say(mode.." off",1)
@@ -437,12 +495,10 @@ local function toggle(m,mode)
  local n=Y
  if mode=="Gravity lock" then
   local cf=m.seat.CFrame
-  local hit=probe(m,-cf.UpVector,14)
-  for _,dir in ipairs({cf.LookVector,cf.RightVector,-cf.RightVector,Y,-Y}) do
-   local v=probe(m,dir,12)
-   if v and (not hit or v.Distance<hit.Distance) then hit=v end
-  end
-  if not hit then return say("Move closer to a surface.") end
+  local front=probe(m,cf.LookVector,46)
+  if front and front.Normal.Y<.55 and latch(m,front) then return end
+  local hit=probe(m,-cf.UpVector,18) or probe(m,-Y,18)
+  if not hit then return say("Aim at a wall within 120 studs.") end
   n=hit.Normal
   m.clearance=clamp(hit.Distance,3,4)
   m.turnAt=m.clock
@@ -455,13 +511,15 @@ local function toggle(m,mode)
  say(mode.." on",1.3)
 end
 local function dash(m,dir)
- if m.clock<m.dashReady then return end
+ if m.clock<m.dashReady or m.pull then return end
  local up=m.mode and m.up or Y
  local right=unit(plane(m.seat.CFrame.RightVector,up),m.seat.CFrame.RightVector)
  m.axis=right*dir
- m.sideSpeed=m.root.AssemblyLinearVelocity:Dot(m.axis)
+ local current=m.root.AssemblyLinearVelocity:Dot(m.axis)
+ m.sideSpeed=clamp(current,-45,45)
+ m.root:ApplyImpulse(m.axis*((235-current)*m.root.AssemblyMass))
  m.dashStart=m.clock
- m.dashReady=m.clock+.55
+ m.dashReady=m.clock+.48
 end
 local function jump(m)
  if m.clock<m.jumpReady or m.burn then return end
@@ -496,6 +554,9 @@ local function gravity(m,dt,p,v)
    m.axis=nil
    m.turnAt=m.clock+.32
    m.corner=climb
+   m.heading=climb
+   m.goal=nil
+   m.driving=true
    hit=probe(m,-n,22)
   end
  end
@@ -509,6 +570,42 @@ local function gravity(m,dt,p,v)
  local a=spring(m.clearance-hit.Distance,v:Dot(n),135,22)
  return Y*workspace.Gravity+n*a
 end
+local function mouseVector(m)
+ local camera=workspace.CurrentCamera
+ if not camera then return end
+ local mouse=Input:GetMouseLocation()
+ local ray=camera:ViewportPointToRay(mouse.X,mouse.Y)
+ local hit=workspace:Raycast(ray.Origin,ray.Direction*2000,m.params)
+ if hit then return hit.Position end
+ return ray.Origin+ray.Direction*500
+end
+
+-- Drive in the surface plane, leaving the suspension and dash independent.
+local function drive(m,dt,p,v)
+ local n=m.up
+ local head=unit(plane(m.heading,n),unit(plane(m.seat.CFrame.LookVector,n),-Vector3.zAxis))
+ local locked=m.mode=="Gravity lock"
+ local corner=locked and m.corner and m.clock<m.turnAt
+ local speed=locked and 76 or 110
+ if corner then head=m.corner
+ elseif m.driving and not m.axis then
+  if m.follow or Input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+   m.goal=mouseVector(m) or m.goal
+  end
+  if m.goal then
+   local to=plane(m.goal-p,n)
+   if to.Magnitude>1 then head=to.Unit end
+   speed=math.min(speed,math.max(0,to.Magnitude-1)*4)
+  end
+ end
+ m.heading=head
+ local desired=m.driving and head*speed or ZERO
+ local diff=desired-plane(v,n)
+ if m.axis then diff=plane(diff,m.axis) end
+ local accel=diff*12
+ if accel.Magnitude>950 then accel=accel.Unit*950 end
+ return accel
+end
 local function manualStep(dt)
  if not manual then return end
  local m=manualState()
@@ -518,43 +615,43 @@ local function manualStep(dt)
  local v,p=root.AssemblyLinearVelocity,root.Position
  local acc=ZERO
  if m.burn and (m.clock>=m.burn or Input:GetFocusedTextBox() or not Input:IsKeyDown(K.W)) then m.burn=nil end
- if m.burn then
+ if m.pull then
+  local delta=m.pull-p
+  local desired=unit(delta,ZERO)*math.min(112,delta.Magnitude*6)
+  local thrust=(desired-v)*15
+  if thrust.Magnitude>1200 then thrust=thrust.Unit*1200 end
+  acc=Y*workspace.Gravity+thrust
+  if delta.Magnitude<1.8 and v.Magnitude<15 then
+   m.pull=nil
+   m.driving=true
+   m.follow=false
+   m.goal=nil
+   m.turnAt=m.clock+.22
+   say("Locked / click to steer",1)
+  elseif m.clock>m.timeout then releaseMount(m) say("Approach blocked.") return end
+ elseif m.burn then
   acc=m.jet*(165+workspace.Gravity*math.max(0,m.jet.Y))
   if m.mode=="Hover" then m.resume=m.clock+.36 end
  elseif m.mode=="Hover" and m.clock>=m.resume then
   local floor=probe(m,-Y,1800)
   if floor then
    local targetY=floor.Position.Y+10
-   local change=clamp(targetY-m.level,-42*dt,68*dt)
-   m.level=m.level+change
+   m.level=m.level+clamp(targetY-m.level,-42*dt,68*dt)
   end
   acc=Y*(workspace.Gravity+spring(m.level-p.Y,v.Y,55,14))
  elseif m.mode=="Gravity lock" then
   acc=gravity(m,dt,p,v)
  end
  if m.align then
-  local up=m.up
-  local cf=m.seat.CFrame
-  local forward=unit(plane(cf.LookVector,up),unit(up:Cross(cf.RightVector),Vector3.zAxis))
-  if m.mode=="Gravity lock" and m.corner and m.clock<m.turnAt then forward=m.corner end
-  -- Only align the up axis outside a corner so the Jeep can still turn.
-  local turning=m.mode=="Gravity lock" and m.corner~=nil and m.clock<m.turnAt
-  if turning then
-   m.align.PrimaryAxisOnly=false
-   m.att.CFrame=CFrame.identity
-   m.align.CFrame=CFrame.lookAt(ZERO,forward,up)*m.offset
-  else
-   m.att.CFrame=m.offset:Inverse()*CFrame.Angles(0,0,pi/2)
-   m.align.PrimaryAxisOnly=true
-   m.align.CFrame=CFrame.fromMatrix(ZERO,up,forward)
-  end
+  if not m.pull then acc=acc+drive(m,dt,p,root.AssemblyLinearVelocity) end
+  m.align.CFrame=CFrame.lookAt(ZERO,m.heading,m.up)*m.offset
  end
  if m.axis then
   local t=m.clock-m.dashStart
-  local desired=m.sideSpeed+(t<.155 and 108 or 0)
+  local desired=t<.205 and 235 or m.sideSpeed
   local diff=desired-root.AssemblyLinearVelocity:Dot(m.axis)
-  acc=acc+m.axis*clamp(diff*35,-2100,2100)
-  if t>=.31 then m.axis=nil end
+  acc=acc+m.axis*clamp(diff*math.min(42,1/dt),-3900,3900)
+  if t>=.34 then m.axis=nil end
  end
  if acc.Magnitude>.001 then root:ApplyImpulse(acc*root.AssemblyMass*math.min(dt,.05)) end
 end
@@ -584,6 +681,25 @@ Input.InputBegan:Connect(function(input,processed)
    end
   end
   return
+ end
+ if key==K.Y or key==K.X then
+  local active=manualState()
+  if active then active.cruise=key==K.Y end
+ end
+ if manual and manual.mode and manualState() then
+  local m=manual
+  if key==K.X then
+   m.driving,m.follow,m.goal,m.axis=false,false,nil,nil
+   if m.pull then releaseMount(m) end
+   return
+  elseif key==K.Y or input.UserInputType==Enum.UserInputType.MouseButton1 then
+   if not m.pull then
+    m.driving=true
+    m.follow=key==K.Y or m.cruise==true
+    m.goal=mouseVector(m)
+   end
+   return
+  end
  end
  if key~=K.A and key~=K.D and key~=K.W and key~=K.Q and key~=K.V then return end
  local m=manualState()
