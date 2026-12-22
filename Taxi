@@ -288,11 +288,13 @@ local function toggleView(s)
    return
   end
   local center=s.root.Position+Y*2
-  local arm=Y*12-view.forward*22
+  local arm=Y*7-view.forward*22
   local hit=workspace:Raycast(center,arm,s.params)
   if hit then arm=arm.Unit*math.max(.5,hit.Distance-1) end
-  local aim=s.root.Position+view.forward*21-Y*RIDE_HEIGHT
-  cam.CFrame=CFrame.lookAt(center+arm,aim)
+  -- Keep the horizon visible even when a wall shortens the camera arm.
+  local eye=center+arm
+  local aim=eye+(view.forward-Y*math.tan(math.rad(9)))*48
+  cam.CFrame=CFrame.lookAt(eye,aim)
   cam.Focus=CFrame.new(aim)
  end
  view.connection=Run.PreRender:Connect(update)
@@ -1163,7 +1165,7 @@ local function updateLink(dt)
  end
  if root then
   local distance=(person.Position-root.Position).Magnitude
-  if ride and ride.rc then note=ride.view and "RC CAM" or "RC"
+  if ride and ride.rc then note=ride.view and "RC ROAD" or "RC"
   elseif ride and ride.recall then
    local mode=ride.valet and "VALET" or ride.follow and "FOLLOW" or ride.emergencyCall and "EXPRESS" or "RECALL"
    if ride.responding then note=mode.." / MOVING"
