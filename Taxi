@@ -1,4 +1,4 @@
--- Z in a helicopter pilot seat toggles one of two optional Eclipse escorts.
+-- M recruits up to two empty helicopters automatically. Only the Jeep needs Z.
 -- Eclipse: M on the hood of your tagged empty Jeep to launch or land.
 -- Jeep / Hold N to steer the empty tagged Jeep toward the cursor. J: toggle tagged Jeep camera. Right-click: face the road ahead. All assists require a seated Z tag.
 -- While holding N: F thruster, V hover.
@@ -487,7 +487,7 @@ local function paintTag(jeep,seat,wing)
  tag.removed=jeep.DescendantRemoving:Connect(function(obj) restore(tag,obj) end)
  return tag
 end
--- The escort slots are independent of the Jeep tag and never search for substitutes.
+-- Only helicopter slots can be replaced. The tagged Jeep stays manual.
 local wings={}
 local function releaseWing(tag)
  local f=tag.flight
@@ -505,11 +505,13 @@ local function clearWing(i)
  tag.removed:Disconnect()
  for obj in pairs(tag.props) do restore(tag,obj) end
 end
+local heliSeat
 local function maintainWings()
  for i=1,2 do
   local t=wings[i]
   if t then
-   if not t.jeep:IsDescendantOf(workspace) or not t.seat:IsDescendantOf(t.jeep) then
+   local _,root=heliSeat(t.jeep)
+   if not t.flight or root~=t.flight.root or not t.seat:IsDescendantOf(t.jeep) then
     clearWing(i)
    else
     repaint(t)
@@ -517,44 +519,76 @@ local function maintainWings()
   end
  end
 end
-local function helicopterTag()
- local ch=player.Character
- local h=ch and ch:FindFirstChildOfClass("Humanoid")
- local seat=h and h.Health>0 and h.SeatPart
- if not seat then return false end
- local model=seat.Parent
- while model and model~=workspace do
-  if model:IsA("Model") and model.Name:lower():find("helicopter",1,true) then break end
-  model=model.Parent
- end
- if not model or model==workspace then return false end
- maintainWings()
- for i=1,2 do
-  if wings[i] and wings[i].jeep==model then
-   clearWing(i)
-   say("Escort "..i.." released")
-   return true
+local fleet={}
+local function rememberHeli(m)
+ if m:IsA("Model") and not fleet[m] then fleet[m]={last=-1,retry=0} end
+end
+local function retire(tag,delay)
+ local info=fleet[tag.jeep]
+ if info then info.retry=os.clock()+delay end
+ if tag.flight then clearWing(tag.flight.slot) end
+end
+heliSeat=function(m)
+ local name=m.Name:lower()
+ if not (name:find("heli",1,true) or name:find("chopper",1,true)) then return end
+ if not m:IsDescendantOf(workspace) or m:FindFirstChildOfClass("Humanoid") then return end
+ local best,score,body=nil,-1,{}
+ for _,p in ipairs(m:GetDescendants()) do
+  if p:IsA("Seat") or p:IsA("VehicleSeat") then
+   if p.Occupant or p:FindFirstChild("SeatWeld") then return end
+   local rank=p:IsA("VehicleSeat") and 2 or 0
+   if p.Name:lower():find("pilot",1,true) then rank=rank+4 end
+   if rank>score then best,score=p,rank end
+  elseif p:IsA("BasePart") and p.AssemblyRootPart then
+   body[p.AssemblyRootPart]=true
   end
  end
- if not seat:IsA("VehicleSeat") and model:FindFirstChildWhichIsA("VehicleSeat",true) then
-  say("Tag from the pilot seat.")
-  return true
+ local r=best and best.AssemblyRootPart
+ if r and body[r] and not r.Anchored and r:IsDescendantOf(m) then return best,r end
+end
+local function recruit(s)
+ if ride~=s or s.landing or s.detached or not tagged or tagged.jeep~=s.jeep then return end
+ local taken={[s.root]=true,[s.jeep]=true}
+ for i=1,2 do
+  local t=wings[i]
+  if t and t.flight then taken[t.jeep]=true taken[t.flight.root]=true end
  end
- local i=not wings[1] and 1 or not wings[2] and 2
- if not i then
-  say("Both escorts tagged. Untag one with Z.")
-  return true
+ local list={}
+ local now=os.clock()
+ for m,info in pairs(fleet) do
+  if not taken[m] and info.retry<=now then
+   local seat,r=heliSeat(m)
+   if r and not taken[r] then
+    table.insert(list,{m=m,seat=seat,r=r,info=info,d=(r.Position-s.root.Position).Magnitude})
+   end
+  end
  end
- wings[i]=paintTag(model,seat,i)
- say(i==1 and "Left escort tagged" or "Right escort tagged")
- return true
+ table.sort(list,function(a,b)
+  if a.info.last~=b.info.last then return a.info.last<b.info.last end
+  return a.d<b.d
+ end)
+ for _,a in ipairs(list) do
+  local i=not wings[1] and 1 or not wings[2] and 2
+  if not i then break end
+  if not taken[a.r] then
+   a.info.last=now
+   wings[i]=paintTag(a.m,a.seat,i)
+   taken[a.r]=true
+  end
+ end
 end
 
 local function beginWings(s)
+ if not s.scanned then
+  for i=1,2 do clearWing(i) end
+  for _,obj in ipairs(workspace:GetDescendants()) do rememberHeli(obj) end
+  s.scanned=true
+ end
+ s.scanAt=os.clock()+.75
+ recruit(s)
  for i=1,2 do
   local tag=wings[i]
-  if tag then
-   releaseWing(tag)
+  if tag and not tag.flight then
    local model,seat=tag.jeep,tag.seat
    local root=seat.AssemblyRootPart
    if root and not root.Anchored and root:IsDescendantOf(model)
@@ -581,10 +615,10 @@ local function beginWings(s)
     end
     tag.flight={root=root,align=align,mount=mount,seats=seats,params=params,
      offset=seat.CFrame.Rotation:ToObjectSpace(root.CFrame.Rotation),axis=s.heading,
-     side=i==1 and -1 or 1,start=root.Position,age=0,last=root.Position,
+     side=i==1 and -1 or 1,slot=i,spread=17,start=root.Position,age=0,last=root.Position,
      gap=floor and clamp(floor.Distance,1.5,14) or 5,check=.4,stalled=0,
      leader=s}
-   end
+   else clearWing(i) end
   end
  end
 end
@@ -594,10 +628,10 @@ local function stepWing(tag,dt)
  local r=f.root
  if not r.Parent or r.Anchored or not r:IsDescendantOf(tag.jeep)
   or not tag.jeep:IsDescendantOf(workspace) or tag.seat.AssemblyRootPart~=r
-  or not f.align.Parent or not f.mount.Parent then return releaseWing(tag) end
+  or not f.align.Parent or not f.mount.Parent then return retire(tag,1) end
  for _,seat in ipairs(f.seats) do
   if not seat.Parent or seat.Occupant or seat:FindFirstChild("SeatWeld") then
-   return releaseWing(tag)
+   return retire(tag,1)
   end
  end
  dt=clamp(dt,.0001,.05)
@@ -610,9 +644,9 @@ local function stepWing(tag,dt)
   -- Descend independently: the Jeep can touch down before either helicopter.
   f.land=f.land or flat(p)
   local floor=workspace:Raycast(p,-Y*1800,f.params)
-  if not floor then return releaseWing(tag) end
+  if not floor then return retire(tag,1) end
   dest=f.land+Y*(floor.Position.Y+f.gap)
-  if floor.Distance<=f.gap+.55 and v.Magnitude<5 then return releaseWing(tag) end
+  if floor.Distance<=f.gap+.55 and v.Magnitude<5 then return retire(tag,1) end
  else
   local forward=s.heading*cos(s.angle)+s.side*sin(s.angle)
   local turn=math.atan2(f.axis:Cross(forward).Y,f.axis:Dot(forward))
@@ -620,7 +654,11 @@ local function stepWing(tag,dt)
   f.axis=unit(f.axis*cos(yaw)+Y:Cross(f.axis)*sin(yaw),forward)
   local side=f.axis:Cross(Y)
   -- Mirror both slots at the same altitude, including at orbit speed.
-  local offset=side*(f.side*17)-f.axis*12
+  local other=wings[3-f.slot]
+  local pair=other and other.flight and other.flight.leader==s and other.flight.responding
+  local width=(pair or not f.responding) and 17 or 0
+  f.spread=f.spread+clamp(width-f.spread,-dt*14,dt*14)
+  local offset=side*(f.side*f.spread)-f.axis*(20-8*f.spread/17)
   dest=s.root.Position+offset+Y*6
   feed=(s.escortVelocity or s.root.AssemblyLinearVelocity)+Y:Cross(offset)*(yaw/dt)
   if f.joined then lead=(s.escortAccel or ZERO)-offset*(yaw/dt)^2 end
@@ -649,23 +687,23 @@ local function stepWing(tag,dt)
  f.align.CFrame=CFrame.lookAt(ZERO,f.axis,Y)*CFrame.Angles(clamp(accel:Dot(f.axis)*-.0018,-.18,.18),0,bank)*f.offset
  r:ApplyImpulse((accel+Y*workspace.Gravity)*dt*r.AssemblyMass)
  if f.age>=f.check then
-  if delta.Magnitude>10 and (f.last-p).Magnitude<.6 then
+  local moved=(f.last-p).Magnitude
+  if moved>.6 or delta.Magnitude<6 then f.responding=true end
+  if delta.Magnitude>10 and moved<.6 then
    f.stalled=f.stalled+1
   else f.stalled=0 end
   f.last,f.check=p,f.age+.4
   if f.stalled>=5 then
-   releaseWing(tag)
-   say("Escort unavailable. Tag retained.")
+   retire(tag,6)
   end
  end
 end
 
 local function toggleTag()
- if helicopterTag() then return end
  if garage then return say("Recall the parked Jeep first.") end
  if ride then return say("Finish or cancel the trip first.") end
  local seat,_,jeep=seatedJeep()
- if not seat then return say("Sit in a Jeep or helicopter to tag it.") end
+ if not seat then return say("Sit in your Jeep to tag it.") end
  if not seat:IsA("VehicleSeat") and jeep:FindFirstChildWhichIsA("VehicleSeat",true) then
   return say("Use the driver seat to tag.")
  end
@@ -1375,6 +1413,10 @@ local function updateLink(dt)
  if refresh>0 then return end
  refresh=.25
  maintainWings()
+ if ride and ride.eclipse and not ride.landing and not ride.detached
+  and (not wings[1] or not wings[2]) and os.clock()>=(ride.scanAt or 0) then
+  beginWings(ride)
+ end
  if tagged then repaint(tagged) end
  local ch=player.Character
  local person=ch and ch:FindFirstChild("HumanoidRootPart")
@@ -1627,6 +1669,8 @@ end
 
 local hooks={}
 local function bind(signal,fn) table.insert(hooks,signal:Connect(fn)) end
+bind(workspace.DescendantAdded,rememberHeli)
+bind(workspace.DescendantRemoving,function(obj) fleet[obj]=nil end)
 bind(Input.InputBegan,function(input,processed)
  if processed or Input:GetFocusedTextBox() then return end
  local key=input.KeyCode
