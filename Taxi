@@ -1518,25 +1518,15 @@ bind(Input.InputEnded,function(input)
  if input.UserInputType==Enum.UserInputType.MouseButton1 then manual.steering=false end
 end)
 local uiElapsed=0
--- Supply the same physical frame during ascent, orbit, braking and touchdown.
--- The airborne flag controls intake only, never the existing reserve.
+-- One reference for the lifetime of the airborne platform. No proximity fallback.
 local rackRoot=Instance.new("ObjectValue")
 rackRoot.Name="EclipseRackRoot"
 rackRoot.Parent=gui
 local function rackFrame()
- local seat=tagged and tagged.seat
- local r=seat and seat.AssemblyRootPart
- local ch=player.Character
- local person=ch and ch:FindFirstChild("HumanoidRootPart")
- if not r or not r.Parent or not person or garage then
-  rackRoot.Value=nil
-  return
- end
- local distance=(person.Position-r.Position).Magnitude
- local aboard=ride and ride.eclipse and not ride.detached
- local near=distance<(rackRoot.Value and 15 or 9)
- if aboard or near then
-  rackRoot.Value=r
+ local s=ride
+ if s and s.eclipse and not s.detached and not s.landing and s.root.Parent then
+  rackRoot.Value=s.root
+  gui:SetAttribute("EclipseForward",s.heading)
  else
   rackRoot.Value=nil
  end
