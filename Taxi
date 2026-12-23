@@ -274,6 +274,14 @@ local function stop(message,arrived)
  stamp=stamp+1
  status.Visible=false
  if s then
+  if s.eclipse then
+   if s.hum.Parent then
+    if s.hum.WalkSpeed==0 then s.hum.WalkSpeed=s.walkSpeed end
+    s.hum:SetStateEnabled(Enum.HumanoidStateType.Jumping,s.jumpEnabled)
+   end
+   player.CameraMinZoomDistance=s.oldMin
+   player.CameraMaxZoomDistance=s.oldMax
+  end
   if s.rc and s.root.Parent and not s.root.Anchored and s.seat.AssemblyRootPart==s.root
    and s.root:IsDescendantOf(s.jeep) and not occupied(s.jeep) then
    s.root:ApplyImpulse(-flat(s.root.AssemblyLinearVelocity)*s.root.AssemblyMass)
@@ -1285,7 +1293,8 @@ local function autoStep(dt)
 end
 
 -- Eclipse: M toggles lift/landing on the tagged Jeep. MissileMode owns the camera.
-local HEIGHT,RADIUS,CRUISE=215,320,98
+local HEIGHT,CRUISE=215,98
+local focused=true
 local function missileFlight()
  local link=gui.Parent and gui.Parent:FindFirstChild("MissileModeLocal")
  return link and link:GetAttribute("FlightActive")==true or false
@@ -1335,8 +1344,8 @@ local function eclipseToggle()
  local s={eclipse=true,initial=level,root=root,seat=seat,jeep=jeep,person=person,hum=h,
   params=params,deck=deck,foot=hit.Distance,offset=person.Position-p,start=p,
   height=p.Y+HEIGHT,clearance=base and clamp(base.Distance,2,6) or RIDE_HEIGHT,
-  angle=0,speed=0,heading=heading,side=heading:Cross(Y),phase="ASCENT",
-  anchor=flat(p),blocked=0,elapsed=0}
+  speed=0,heading=heading,phase="ASCENT",
+  elapsed=0}
  releaseView()
  clearGesture()
  clearManual()
@@ -1344,57 +1353,17 @@ local function eclipseToggle()
  engage(s)
  s.align.Responsiveness=24
  s.align.MaxAngularVelocity=4
- say("Eclipse | M to land",1.5)
+ s.walkSpeed=h.WalkSpeed
+ s.jumpEnabled=h:GetStateEnabled(Enum.HumanoidStateType.Jumping)
+ h.WalkSpeed=0
+ h.Jump=false
+ h:SetStateEnabled(Enum.HumanoidStateType.Jumping,false)
+ s.oldMin,s.oldMax=player.CameraMinZoomDistance,player.CameraMaxZoomDistance
+ player.CameraMaxZoomDistance=math.max(s.oldMax,180)
+ player.CameraMinZoomDistance=math.max(s.oldMin,64)
+ say("WASD fly  |  Space up  |  Ctrl down  |  H deploy  |  M land",4)
 end
 
--- Feed a single eased sidestep into the existing platform and rider controller.
-local function evadeStep(s,p,dt)
- local link=gui.Parent and gui.Parent:FindFirstChild("MissileModeLocal")
- local token=link and link:GetAttribute("EvadeToken")
- if s.landing or s.detached then s.evade=nil s.breakDir=nil return ZERO end
- local now=os.clock()
- local axis=link and link:GetAttribute("BreakAxis")
- if axis and now<(link:GetAttribute("BreakUntil") or 0) then
-  -- Keep the same side through the burst. Recheck the swept path as we move.
-  s.evade=nil
-  s.evadeToken=token
-  s.evadeAfter=s.elapsed+.32
-  local dir=s.breakDir or axis
-  if dir:Dot(axis)<0 then axis=-axis end
-  dir=unit(dir:Lerp(axis,1-math.exp(-4*dt)),dir)
-  local ahead=Y:Cross(dir)
-  for _,option in ipairs({dir,ahead,-ahead,-dir}) do
-   local reach=option*26+flat(s.root.AssemblyLinearVelocity)*.18
-   if not workspace:Blockcast(CFrame.new(p),Vector3.new(12,11,12),reach,s.params) then
-    s.breakDir=option
-    return option*68
-   end
-  end
-  return ZERO
- end
- s.breakDir=nil
- if token and token~=s.evadeToken then
-  s.evadeToken=token
-  local axis=link:GetAttribute("EvadeAxis")
-  if axis and not s.evade and s.elapsed>=(s.evadeAfter or 0)
-    and os.clock()-(link:GetAttribute("EvadeTime") or -10)<.35 then
-   for _,dir in ipairs({axis,-axis}) do
-    if not workspace:Blockcast(CFrame.new(p),Vector3.new(11,10,11),dir*17,s.params) then
-     s.evade={dir=dir,t=0}
-     s.evadeAfter=s.elapsed+.85
-     break
-    end
-   end
-  end
- end
- local e=s.evade
- if not e then return ZERO end
- local u=math.min(1,e.t/.52)
- e.t=e.t+dt
- local w=math.min(1,e.t/.52)
- if w>=1 then s.evade=nil end
- return e.dir*(13*(w*w*(3-2*w)-u*u*(3-2*u))/math.max(dt,.001))
-end
 local function eclipseStep(s,dt)
  local r,h,person=s.root,s.hum,s.person
  if available()~=r or not s.align.Parent or not h.Parent or h.Health<=0
@@ -1406,31 +1375,43 @@ local function eclipseStep(s,dt)
  s.elapsed=s.elapsed+dt
  local flying=missileFlight()
  if p.Y>s.height-5 then s.aloft=true end
- local moving=flying and s.aloft and not s.landing
- s.blocked=math.max(0,s.blocked-dt)
- local speed=moving and s.blocked==0 and CRUISE or 0
- s.speed=s.speed+clamp(speed-s.speed,-68*dt,50*dt)
- s.angle=s.angle+s.speed*dt/RADIUS
- local tangent=s.heading*cos(s.angle)+s.side*sin(s.angle)
- local vel=tangent*s.speed
- if s.speed>0 then
-  local reach=10+s.speed*.18+s.speed*s.speed/130
-  local obstacle=workspace:Blockcast(CFrame.new(p),Vector3.new(11,10,11),tangent*reach,s.params)
-  if obstacle then
-   if s.blocked<=0 then s.angle=s.angle+pi end
-   s.blocked=2
-   vel=ZERO
-   s.speed=0
-   s.anchor=flat(p)
-  end
+ local control=s.aloft and not s.landing and not s.detached and not flying
+  and focused and not Input:GetFocusedTextBox() and workspace.CurrentCamera
+ local vel=ZERO
+ local climb=0
+ if control then
+  local function held(k) return Input:IsKeyDown(k) and 1 or 0 end
+  local look=unit(flat(control.CFrame.LookVector),s.heading)
+  local wish=look*(held(K.W)-held(K.S))+look:Cross(Y)*(held(K.D)-held(K.A))
+  vel=wish*(CRUISE/math.max(1,wish.Magnitude))
+  climb=held(K.Space)-held(K.LeftControl)
  end
- local dodge=evadeStep(s,p,dt)
- if s.breakDir then vel=vel*.35 end
- vel=vel+dodge
- s.anchor=s.anchor+vel*dt
- local drift=s.anchor-flat(p)
- if drift.Magnitude>15 then s.anchor=flat(p) drift=ZERO end
- local horizontal=vel+drift*2
+ local current=flat(v)
+ local box=Vector3.new(12,11,12)
+ local function safeSpeed(dir,speed)
+  local distance=9+speed*.12+speed*speed/300
+  local hit=workspace:Blockcast(CFrame.new(p),box,dir*distance,s.params)
+  return hit and math.sqrt(260*math.max(0,hit.Distance-6)) or speed
+ end
+ if vel.Magnitude>.01 then
+  vel=vel.Unit*math.min(vel.Magnitude,safeSpeed(vel.Unit,vel.Magnitude))
+ end
+ if current.Magnitude>5 and safeSpeed(current.Unit,current.Magnitude)<current.Magnitude*.8 then
+  vel=ZERO
+ end
+ s.speed=current.Magnitude
+ local verticalInput
+ if s.aloft and not s.landing then
+  if climb~=0 then
+   verticalInput=climb*math.min(52,safeSpeed(Y*climb,60))
+   s.brakingY=true
+  elseif s.brakingY then
+   verticalInput=0
+   if math.abs(v.Y)<.4 then s.brakingY=false end
+  end
+  if verticalInput then s.height=p.Y end
+ end
+ local horizontal=vel
  local target=s.height
  local down=s.landing and s.speed<1 and flat(v).Magnitude<5
  if down then
@@ -1447,37 +1428,27 @@ local function eclipseStep(s,dt)
   end
  elseif s.landing then
   target=p.Y
- elseif moving then
-  target=target+sin(s.angle*2)*18
  end
  if s.aloft and not s.landing and not s.detached then
   gui:SetAttribute("EclipseActive",true)
  end
  s.phase=s.landing and (down and "DESCENT" or "BRAKING")
-  or not s.aloft and "ASCENT" or s.blocked>0 and "TURN"
-  or moving and "ORBIT" or s.speed>1 and "BRAKING" or "HOVER"
+  or not s.aloft and "ASCENT"
+  or (vel.Magnitude>0 or climb~=0) and "FLIGHT" or s.speed>1 and "BRAKING" or "HOVER"
  local gap=target-p.Y
- local vy=clamp(gap*2,-math.min(47,math.sqrt(95*math.abs(gap))),65)
+ local vy=verticalInput or clamp(gap*2,-math.min(47,math.sqrt(95*math.abs(gap))),65)
  local accel=(horizontal-flat(v))*6
- local limit=(s.evade or s.elapsed<(s.evadeAfter or 0)) and 245 or 86
+ local limit=195
  if accel.Magnitude>limit then accel=accel.Unit*limit end
- accel=accel+Y*clamp((vy-v.Y)*7,-95,110)
+ local brake=verticalInput and 170 or 95
+ accel=accel+Y*clamp((vy-v.Y)*(verticalInput and 10 or 7),-brake,verticalInput and brake or 110)
  r:ApplyImpulse((accel+Y*workspace.Gravity)*dt*r.AssemblyMass)
  if not s.aloft and not s.landing and s.elapsed>1.8 and p.Y<s.start.Y+3 then
   return stop("Eclipse | Jeep did not lift.")
  end
  if s.detached then return end
- -- Keep the two assemblies separate. Walk only onto supported surfaces.
+ -- Keep the pilot on the original spot while movement keys fly the Jeep.
  local offset=s.offset
- if not flying and h.MoveDirection.Magnitude>.01 then
-  local proposed=offset+flat(h.MoveDirection)*dt*6
-  local spot=workspace:Raycast(p+proposed+Y,-Y*(s.foot+2),s.deck)
-  if spot and spot.Normal.Y>.7 and not spot.Instance:IsA("Seat") and not spot.Instance:IsA("VehicleSeat")
-     and math.abs(spot.Distance-s.foot-1)<.65 then
-   offset=flat(proposed)+Y*(spot.Position.Y+s.foot-p.Y)
-   s.offset=offset
-  end
- end
  local errorPos=p+offset-person.Position
  if errorPos.Magnitude>12 or person.AssemblyRootPart==r then
   gui:SetAttribute("EclipseActive",false)
@@ -1604,7 +1575,9 @@ bind(Run.PreSimulation,function(dt)
  end
 end)
 local function reset() releaseView() idleTime=0 clearGesture() clearManual() stop() end
+bind(Input.WindowFocused,function() focused=true end)
 bind(Input.WindowFocusReleased,function()
+ focused=false
  if ride and ride.eclipse then clearGesture() return end
  reset()
 end)
