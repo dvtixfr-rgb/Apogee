@@ -1400,9 +1400,6 @@ local function eclipseStep(s,dt)
   target=target+sin(s.angle*2)*18
  end
  if s.aloft and not s.landing and not s.detached then
-  gui:SetAttribute("EclipsePosition",p)
-  gui:SetAttribute("EclipseVelocity",v)
-  gui:SetAttribute("EclipseHeading",tangent)
   gui:SetAttribute("EclipseActive",true)
  end
  s.phase=s.landing and (down and "DESCENT" or "BRAKING")
@@ -1521,7 +1518,31 @@ bind(Input.InputEnded,function(input)
  if input.UserInputType==Enum.UserInputType.MouseButton1 then manual.steering=false end
 end)
 local uiElapsed=0
+-- Supply the same physical frame during ascent, orbit, braking and touchdown.
+-- The airborne flag controls intake only, never the existing reserve.
+local rackRoot=Instance.new("ObjectValue")
+rackRoot.Name="EclipseRackRoot"
+rackRoot.Parent=gui
+local function rackFrame()
+ local seat=tagged and tagged.seat
+ local r=seat and seat.AssemblyRootPart
+ local ch=player.Character
+ local person=ch and ch:FindFirstChild("HumanoidRootPart")
+ if not r or not r.Parent or not person or garage then
+  rackRoot.Value=nil
+  return
+ end
+ local distance=(person.Position-r.Position).Magnitude
+ local aboard=ride and ride.eclipse and not ride.detached
+ local near=distance<(rackRoot.Value and 15 or 9)
+ if aboard or near then
+  rackRoot.Value=r
+ else
+  rackRoot.Value=nil
+ end
+end
 bind(Run.PreSimulation,function(dt)
+ rackFrame()
  uiElapsed=uiElapsed+dt
  if uiElapsed>=.2 then
   autoStep(math.min(uiElapsed,.4))
