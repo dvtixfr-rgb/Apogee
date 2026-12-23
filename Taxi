@@ -1347,6 +1347,33 @@ local function eclipseToggle()
  say("Eclipse | M to land",1.5)
 end
 
+-- Feed a single eased sidestep into the existing platform and rider controller.
+local function evadeStep(s,p,dt)
+ local link=gui.Parent and gui.Parent:FindFirstChild("MissileModeLocal")
+ local token=link and link:GetAttribute("EvadeToken")
+ if s.landing or s.detached then s.evade=nil return ZERO end
+ if token and token~=s.evadeToken then
+  s.evadeToken=token
+  local axis=link:GetAttribute("EvadeAxis")
+  if axis and not s.evade and s.elapsed>=(s.evadeAfter or 0)
+    and os.clock()-(link:GetAttribute("EvadeTime") or -10)<.35 then
+   for _,dir in ipairs({axis,-axis}) do
+    if not workspace:Blockcast(CFrame.new(p),Vector3.new(11,10,11),dir*17,s.params) then
+     s.evade={dir=dir,t=0}
+     s.evadeAfter=s.elapsed+.85
+     break
+    end
+   end
+  end
+ end
+ local e=s.evade
+ if not e then return ZERO end
+ local u=math.min(1,e.t/.52)
+ e.t=e.t+dt
+ local w=math.min(1,e.t/.52)
+ if w>=1 then s.evade=nil end
+ return e.dir*(13*(w*w*(3-2*w)-u*u*(3-2*u))/math.max(dt,.001))
+end
 local function eclipseStep(s,dt)
  local r,h,person=s.root,s.hum,s.person
  if available()~=r or not s.align.Parent or not h.Parent or h.Health<=0
@@ -1376,6 +1403,8 @@ local function eclipseStep(s,dt)
    s.anchor=flat(p)
   end
  end
+ local dodge=evadeStep(s,p,dt)
+ vel=vel+dodge
  s.anchor=s.anchor+vel*dt
  local drift=s.anchor-flat(p)
  if drift.Magnitude>15 then s.anchor=flat(p) drift=ZERO end
@@ -1408,7 +1437,8 @@ local function eclipseStep(s,dt)
  local gap=target-p.Y
  local vy=clamp(gap*2,-math.min(47,math.sqrt(95*math.abs(gap))),65)
  local accel=(horizontal-flat(v))*6
- if accel.Magnitude>86 then accel=accel.Unit*86 end
+ local limit=(s.evade or s.elapsed<(s.evadeAfter or 0)) and 245 or 86
+ if accel.Magnitude>limit then accel=accel.Unit*limit end
  accel=accel+Y*clamp((vy-v.Y)*7,-95,110)
  r:ApplyImpulse((accel+Y*workspace.Gravity)*dt*r.AssemblyMass)
  if not s.aloft and not s.landing and s.elapsed>1.8 and p.Y<s.start.Y+3 then
