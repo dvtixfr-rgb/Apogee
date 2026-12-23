@@ -1351,7 +1351,28 @@ end
 local function evadeStep(s,p,dt)
  local link=gui.Parent and gui.Parent:FindFirstChild("MissileModeLocal")
  local token=link and link:GetAttribute("EvadeToken")
- if s.landing or s.detached then s.evade=nil return ZERO end
+ if s.landing or s.detached then s.evade=nil s.breakDir=nil return ZERO end
+ local now=os.clock()
+ local axis=link and link:GetAttribute("BreakAxis")
+ if axis and now<(link:GetAttribute("BreakUntil") or 0) then
+  -- Keep the same side through the burst. Recheck the swept path as we move.
+  s.evade=nil
+  s.evadeToken=token
+  s.evadeAfter=s.elapsed+.32
+  local dir=s.breakDir or axis
+  if dir:Dot(axis)<0 then axis=-axis end
+  dir=unit(dir:Lerp(axis,1-math.exp(-4*dt)),dir)
+  local ahead=Y:Cross(dir)
+  for _,option in ipairs({dir,ahead,-ahead,-dir}) do
+   local reach=option*26+flat(s.root.AssemblyLinearVelocity)*.18
+   if not workspace:Blockcast(CFrame.new(p),Vector3.new(12,11,12),reach,s.params) then
+    s.breakDir=option
+    return option*68
+   end
+  end
+  return ZERO
+ end
+ s.breakDir=nil
  if token and token~=s.evadeToken then
   s.evadeToken=token
   local axis=link:GetAttribute("EvadeAxis")
@@ -1404,6 +1425,7 @@ local function eclipseStep(s,dt)
   end
  end
  local dodge=evadeStep(s,p,dt)
+ if s.breakDir then vel=vel*.35 end
  vel=vel+dodge
  s.anchor=s.anchor+vel*dt
  local drift=s.anchor-flat(p)
