@@ -465,7 +465,7 @@ local function paintTag(jeep,seat,wing)
     or name:find("skid",1,true) or name:find("gear",1,true) then
     return Color3.fromRGB(23,27,32)
    end
-   if name:find("hub",1,true) or name=="engine" or name:find("trim",1,true) then
+   if (name:find("hub",1,true) or name:find("trim",1,true)) and part.Size.Magnitude<3 then
     return Color3.fromRGB(173,145,91)
    end
    local value=math.floor(28+bright*45+.5)
@@ -605,6 +605,7 @@ local function stepWing(tag,dt)
  local p,v=r.Position,r.AssemblyLinearVelocity
  local s=f.leader
  local dest,feed,bank=ZERO,ZERO,0
+ local lead=ZERO
  if ride~=s or s.detached or (s.landing and s.speed<3) then
   -- Descend independently: the Jeep can touch down before either helicopter.
   f.land=f.land or flat(p)
@@ -618,10 +619,11 @@ local function stepWing(tag,dt)
   local yaw=clamp(turn,-1.1*dt,1.1*dt)
   f.axis=unit(f.axis*cos(yaw)+Y:Cross(f.axis)*sin(yaw),forward)
   local side=f.axis:Cross(Y)
-  local spread=48+14*clamp(s.speed/98,0,1)
-  local offset=side*(f.side*spread)-f.axis*42
-  dest=s.root.Position+offset+Y*(18+f.side*4)
-  feed=s.root.AssemblyLinearVelocity+Y:Cross(offset)*(yaw/dt)
+  -- Mirror both slots at the same altitude, including at orbit speed.
+  local offset=side*(f.side*17)-f.axis*12
+  dest=s.root.Position+offset+Y*6
+  feed=(s.escortVelocity or s.root.AssemblyLinearVelocity)+Y:Cross(offset)*(yaw/dt)
+  if f.joined then lead=(s.escortAccel or ZERO)-offset*(yaw/dt)^2 end
   bank=clamp(yaw/dt*.46,-.32,.32)
   local distance=flat(dest-p).Magnitude
   if not f.joined then
@@ -630,7 +632,7 @@ local function stepWing(tag,dt)
    if p.Y<f.start.Y+26 and distance>22 then
     dest=flat(f.start)+Y*height
     feed=ZERO
-   elseif distance>18 then
+   elseif distance>8 then
     dest=flat(dest)+Y*height
    else
     f.joined=true
@@ -642,7 +644,7 @@ local function stepWing(tag,dt)
  local maxSpeed=f.land and 18 or 158
  if horizontal.Magnitude>maxSpeed then horizontal=horizontal.Unit*maxSpeed end
  local vertical=clamp(delta.Y*2.4+feed.Y,f.land and -38 or -65,92)
- local accel=(horizontal+Y*vertical-v)*7
+ local accel=(horizontal+Y*vertical-v)*7+lead
  if accel.Magnitude>180 then accel=accel.Unit*180 end
  f.align.CFrame=CFrame.lookAt(ZERO,f.axis,Y)*CFrame.Angles(clamp(accel:Dot(f.axis)*-.0018,-.18,.18),0,bank)*f.offset
  r:ApplyImpulse((accel+Y*workspace.Gravity)*dt*r.AssemblyMass)
@@ -1593,6 +1595,7 @@ local function eclipseStep(s,dt)
  local accel=(horizontal-flat(v))*6
  if accel.Magnitude>86 then accel=accel.Unit*86 end
  accel=accel+Y*clamp((vy-v.Y)*7,-95,110)
+ s.escortVelocity,s.escortAccel=v,accel
  r:ApplyImpulse((accel+Y*workspace.Gravity)*dt*r.AssemblyMass)
  if not s.aloft and not s.landing and s.elapsed>1.8 and p.Y<s.start.Y+3 then
   return stop("Eclipse | Jeep did not lift.")
