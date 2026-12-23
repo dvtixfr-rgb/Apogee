@@ -270,6 +270,7 @@ local ready=0
 local function stop(message,arrived)
  local s=ride
  ride=nil
+ gui:SetAttribute("EclipseActive",false)
  stamp=stamp+1
  status.Visible=false
  if s then
@@ -1292,6 +1293,7 @@ end
 local function eclipseToggle()
  if ride and ride.eclipse then
   if not ride.landing then
+   gui:SetAttribute("EclipseActive",false)
    ride.landing=true
    ride.phase="BRAKING"
    say("Eclipse | Landing",1.4)
@@ -1355,7 +1357,10 @@ local function eclipseStep(s,dt)
  local p,v=r.Position,r.AssemblyLinearVelocity
  s.elapsed=s.elapsed+dt
  local flying=missileFlight()
- if p.Y>s.height-5 then s.aloft=true end
+ if not s.aloft and p.Y>s.height-5 then
+  s.aloft=true
+  gui:SetAttribute("EclipseActive",not s.landing)
+ end
  local moving=flying and s.aloft and not s.landing
  s.blocked=math.max(0,s.blocked-dt)
  local speed=moving and s.blocked==0 and CRUISE or 0
@@ -1423,6 +1428,7 @@ local function eclipseStep(s,dt)
  end
  local errorPos=p+offset-person.Position
  if errorPos.Magnitude>12 or person.AssemblyRootPart==r then
+  gui:SetAttribute("EclipseActive",false)
   s.detached=true
   s.landing=true
   return say("Eclipse | Rider separated, landing.")
