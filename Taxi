@@ -1,3 +1,4 @@
+-- Eclipse: M on the hood of your tagged empty Jeep to launch or land.
 -- Jeep / Hold N to steer the empty tagged Jeep toward the cursor. J: toggle tagged Jeep camera. Right-click: face the road ahead. All assists require a seated Z tag.
 -- While holding N: F thruster, V hover.
 -- A/D: dash. W: thruster. V: hover.
@@ -222,7 +223,11 @@ local function seatedJeep()
  return seat,root,jeep,ch
 end
 
+local playerGui=player:WaitForChild("PlayerGui")
+local oldTaxi=playerGui:FindFirstChild("MetersRunning")
+if oldTaxi and oldTaxi:GetAttribute("EclipseVersion") then oldTaxi:Destroy() end
 local gui=Instance.new("ScreenGui")
+gui:SetAttribute("EclipseVersion",1)
 gui.Name="MetersRunning"
 gui.ResetOnSpawn=false
 gui.DisplayOrder=7
@@ -372,6 +377,7 @@ local function releaseView()
  if not old then return end
  view=nil
  if old.connection then old.connection:Disconnect() end
+ gui:SetAttribute("JeepCamera",false)
  local cam=old.camera
  if cam==workspace.CurrentCamera and cam.CameraType==Enum.CameraType.Scriptable then
   cam.CFrame=old.frame
@@ -392,6 +398,7 @@ local function toggleView()
  local v={forward=unit(flat(seat.CFrame.LookVector),-Vector3.zAxis),
   camera=cam,frame=cam.CFrame,focus=cam.Focus,kind=cam.CameraType}
  view=v
+ gui:SetAttribute("JeepCamera",true)
  cam.CameraType=Enum.CameraType.Scriptable
  local function update(dt)
   if view~=v then return end
@@ -1209,7 +1216,10 @@ local function updateLink(dt)
  end
  if root then
   local distance=(person.Position-root.Position).Magnitude
-  if ride and ride.rc then note=ride.burn and "RC BOOST" or ride.hover and "RC HOVER" or view and "RC CAM" or "RC"
+  if ride and ride.eclipse then
+   note="ECLIPSE / "..ride.phase
+   distance=math.max(0,root.Position.Y-ride.start.Y)
+  elseif ride and ride.rc then note=ride.burn and "RC BOOST" or ride.hover and "RC HOVER" or view and "RC CAM" or "RC"
   elseif ride and ride.recall then
    local mode=ride.valet and "VALET" or ride.follow and "FOLLOW" or ride.emergencyCall and "EXPRESS" or "RECALL"
    if ride.responding then note=mode.." / MOVING"
@@ -1272,9 +1282,164 @@ local function autoStep(dt)
  end
 end
 
-Input.InputBegan:Connect(function(input,processed)
+-- Eclipse: M toggles lift/landing on the tagged Jeep. MissileMode owns the camera.
+local HEIGHT,RADIUS,CRUISE=215,320,98
+local function missileFlight()
+ local link=gui.Parent and gui.Parent:FindFirstChild("MissileModeLocal")
+ return link and link:GetAttribute("FlightActive")==true or false
+end
+local function eclipseToggle()
+ if ride and ride.eclipse then
+  if not ride.landing then
+   ride.landing=true
+   ride.phase="BRAKING"
+   say("Eclipse | Landing",1.4)
+  end
+  return
+ end
+ if ride or garage then return say("Finish the trip or recall the Jeep first.") end
+ local seat,jeep=selected()
+ if not seat then return say("Sit in a Jeep and tag it with Z first.") end
+ local root=available()
+ local ch=player.Character
+ local h=ch and ch:FindFirstChildOfClass("Humanoid")
+ local person=ch and ch:FindFirstChild("HumanoidRootPart")
+ if not root or not h or not person or h.Health<=0 or h.SeatPart or person.Anchored then
+  return say("Stand on your empty tagged Jeep.")
+ end
+ if root.AssemblyLinearVelocity.Magnitude>7 or seat.CFrame.UpVector.Y<.9 then
+  return say("Start with the Jeep upright and stopped.")
+ end
+ local deck=RaycastParams.new()
+ deck.FilterType=Enum.RaycastFilterType.Include
+ deck.FilterDescendantsInstances={jeep}
+ deck.RespectCanCollide=true
+ local hit=workspace:Raycast(person.Position,-Y*5,deck)
+ if not hit or hit.Normal.Y<.65 or hit.Instance:IsA("Seat") or hit.Instance:IsA("VehicleSeat") then
+  return say("Stand on a flat part of the hood, clear of seats.")
+ end
+ local params=RaycastParams.new()
+ params.FilterType=Enum.RaycastFilterType.Exclude
+ params.FilterDescendantsInstances={jeep,ch}
+ params.RespectCanCollide=true
+ local p=root.Position
+ if workspace:Blockcast(CFrame.new(p),Vector3.new(11,10,11),Y*(HEIGHT+25),params) then
+  return say("Blocked overhead. Move to open ground.")
+ end
+ local base=workspace:Raycast(p,-Y*12,params)
+ local heading=unit(flat(seat.CFrame.LookVector),-Vector3.zAxis)
+ local level=CFrame.lookAt(ZERO,heading,Y)*seat.CFrame.Rotation:ToObjectSpace(root.CFrame.Rotation)
+ local s={eclipse=true,initial=level,root=root,seat=seat,jeep=jeep,person=person,hum=h,
+  params=params,deck=deck,foot=hit.Distance,offset=person.Position-p,start=p,
+  height=p.Y+HEIGHT,clearance=base and clamp(base.Distance,2,6) or RIDE_HEIGHT,
+  angle=0,speed=0,heading=heading,side=heading:Cross(Y),phase="ASCENT",
+  anchor=flat(p),blocked=0,elapsed=0}
+ releaseView()
+ clearGesture()
+ clearManual()
+ idleTime,refresh,reconnect,interrupted=0,0,nil,false
+ engage(s)
+ s.align.Responsiveness=24
+ s.align.MaxAngularVelocity=4
+ say("Eclipse | M to land",1.5)
+end
+
+local function eclipseStep(s,dt)
+ local r,h,person=s.root,s.hum,s.person
+ if available()~=r or not s.align.Parent or not h.Parent or h.Health<=0
+    or h.SeatPart or not person.Parent or person.Anchored then
+  return stop("Eclipse disconnected.")
+ end
+ dt=math.min(dt,.05)
+ local p,v=r.Position,r.AssemblyLinearVelocity
+ s.elapsed=s.elapsed+dt
+ local flying=missileFlight()
+ if p.Y>s.height-5 then s.aloft=true end
+ local moving=flying and s.aloft and not s.landing
+ s.blocked=math.max(0,s.blocked-dt)
+ local speed=moving and s.blocked==0 and CRUISE or 0
+ s.speed=s.speed+clamp(speed-s.speed,-68*dt,50*dt)
+ s.angle=s.angle+s.speed*dt/RADIUS
+ local tangent=s.heading*cos(s.angle)+s.side*sin(s.angle)
+ local vel=tangent*s.speed
+ if s.speed>0 then
+  local reach=10+s.speed*.18+s.speed*s.speed/130
+  local obstacle=workspace:Blockcast(CFrame.new(p),Vector3.new(11,10,11),tangent*reach,s.params)
+  if obstacle then
+   if s.blocked<=0 then s.angle=s.angle+pi end
+   s.blocked=2
+   vel=ZERO
+   s.speed=0
+   s.anchor=flat(p)
+  end
+ end
+ s.anchor=s.anchor+vel*dt
+ local drift=s.anchor-flat(p)
+ if drift.Magnitude>15 then s.anchor=flat(p) drift=ZERO end
+ local horizontal=vel+drift*2
+ local target=s.height
+ local down=s.landing and s.speed<1 and flat(v).Magnitude<5
+ if down then
+  local floor=workspace:Raycast(p,-Y*1800,s.params)
+  if not floor then
+   s.landing=false
+   say("No ground below. Holding altitude.")
+   s.height=p.Y
+  else
+   target=floor.Position.Y+s.clearance
+   if p.Y-target<.55 and math.abs(v.Y)<4 then
+    return stop("Eclipse | Landed")
+   end
+  end
+ elseif s.landing then
+  target=p.Y
+ elseif moving then
+  target=target+sin(s.angle*2)*18
+ end
+ s.phase=s.landing and (down and "DESCENT" or "BRAKING")
+  or not s.aloft and "ASCENT" or s.blocked>0 and "TURN"
+  or moving and "ORBIT" or s.speed>1 and "BRAKING" or "HOVER"
+ local gap=target-p.Y
+ local vy=clamp(gap*2,-math.min(47,math.sqrt(95*math.abs(gap))),65)
+ local accel=(horizontal-flat(v))*6
+ if accel.Magnitude>86 then accel=accel.Unit*86 end
+ accel=accel+Y*clamp((vy-v.Y)*7,-95,110)
+ r:ApplyImpulse((accel+Y*workspace.Gravity)*dt*r.AssemblyMass)
+ if not s.aloft and not s.landing and s.elapsed>1.8 and p.Y<s.start.Y+3 then
+  return stop("Eclipse | Jeep did not lift.")
+ end
+ if s.detached then return end
+ -- Keep the two assemblies separate. Walk only onto supported surfaces.
+ local offset=s.offset
+ if not flying and h.MoveDirection.Magnitude>.01 then
+  local proposed=offset+flat(h.MoveDirection)*dt*6
+  local spot=workspace:Raycast(p+proposed+Y,-Y*(s.foot+2),s.deck)
+  if spot and spot.Normal.Y>.7 and not spot.Instance:IsA("Seat") and not spot.Instance:IsA("VehicleSeat")
+     and math.abs(spot.Distance-s.foot-1)<.65 then
+   offset=flat(proposed)+Y*(spot.Position.Y+s.foot-p.Y)
+   s.offset=offset
+  end
+ end
+ local errorPos=p+offset-person.Position
+ if errorPos.Magnitude>12 or person.AssemblyRootPart==r then
+  s.detached=true
+  s.landing=true
+  return say("Eclipse | Rider separated, landing.")
+ end
+ local correction=errorPos*9
+ if correction.Magnitude>32 then correction=correction.Unit*32 end
+ local delta=v+accel*dt+correction-person.AssemblyLinearVelocity
+ if delta.Magnitude>24 then delta=delta.Unit*24 end
+ person:ApplyImpulse((delta+Y*workspace.Gravity*dt)*person.AssemblyMass)
+end
+
+local hooks={}
+local function bind(signal,fn) table.insert(hooks,signal:Connect(fn)) end
+bind(Input.InputBegan,function(input,processed)
  if processed or Input:GetFocusedTextBox() then return end
  local key=input.KeyCode
+ if key==K.M then eclipseToggle() return end
+ if (ride and ride.eclipse) or missileFlight() then return end
  if key==K.J then toggleView() return end
  if view and input.UserInputType==Enum.UserInputType.MouseButton2 then
   view.forward=unit(flat(tagged.seat.CFrame.LookVector),view.forward)
@@ -1337,7 +1502,7 @@ Input.InputBegan:Connect(function(input,processed)
  elseif key==K.W then jump(m)
  elseif input.UserInputType==Enum.UserInputType.MouseButton1 then m.steering=true end
 end)
-Input.InputEnded:Connect(function(input)
+bind(Input.InputEnded,function(input)
  if input.KeyCode==K.F and ride and ride.rc then ride.burn=nil return end
  if input.KeyCode==K.N and ride and ride.rc then stop() refresh=0 return end
  if input.KeyCode==K.C then callUp(os.clock()) return end
@@ -1346,7 +1511,7 @@ Input.InputEnded:Connect(function(input)
  if input.UserInputType==Enum.UserInputType.MouseButton1 then manual.steering=false end
 end)
 local uiElapsed=0
-Run.PreSimulation:Connect(function(dt)
+bind(Run.PreSimulation,function(dt)
  uiElapsed=uiElapsed+dt
  if uiElapsed>=.2 then
   autoStep(math.min(uiElapsed,.4))
@@ -1355,6 +1520,7 @@ Run.PreSimulation:Connect(function(dt)
  checkGarage(dt)
  if Input:GetFocusedTextBox() then clearGesture() else tickGesture(os.clock()) end
  updateLink(dt)
+ if ride and ride.eclipse then eclipseStep(ride,dt) return end
  if ride then step(dt) return end
  local seat,root,jeep,ch=vehicle()
  if seat then idleTime=0 disarmed=false end
@@ -1364,18 +1530,27 @@ Run.PreSimulation:Connect(function(dt)
  end
 end)
 local function reset() releaseView() idleTime=0 clearGesture() clearManual() stop() end
-Input.WindowFocusReleased:Connect(reset)
-player.CharacterRemoving:Connect(function()
+bind(Input.WindowFocusReleased,function()
+ if ride and ride.eclipse then clearGesture() return end
+ reset()
+end)
+bind(player.CharacterRemoving,function()
  if ride and ride.recall and not ride.valet then interrupted=true end
  reconnect=nil
  badge.Visible=false
  reset()
 end)
-player.CharacterAdded:Connect(function()
+bind(player.CharacterAdded,function()
  if selected() then
   reconnect={untilTime=os.clock()+6,resume=interrupted}
   refresh=0
  end
  interrupted=false
 end)
-if typeof(script)=='Instance' then script.Destroying:Connect(function() reset() releaseGarage() clearTag() gui:Destroy() end) end
+bind(gui.Destroying,function()
+ for _,hook in ipairs(hooks) do hook:Disconnect() end
+ reset()
+ releaseGarage()
+ clearTag()
+end)
+if typeof(script)=='Instance' then bind(script.Destroying,function() gui:Destroy() end) end
