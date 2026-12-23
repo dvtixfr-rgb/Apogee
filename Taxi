@@ -501,8 +501,8 @@ local function clearWing(i)
  if not tag then return end
  wings[i]=nil
  releaseWing(tag)
- tag.added:Disconnect()
- tag.removed:Disconnect()
+ if tag.added then tag.added:Disconnect() end
+ if tag.removed then tag.removed:Disconnect() end
  for obj in pairs(tag.props) do restore(tag,obj) end
 end
 local heliSeat
@@ -572,7 +572,7 @@ local function recruit(s)
   if not i then break end
   if not taken[a.r] then
    a.info.last=now
-   wings[i]=paintTag(a.m,a.seat,i)
+   wings[i]={jeep=a.m,seat=a.seat,props={}}
    taken[a.r]=true
   end
  end
@@ -687,14 +687,33 @@ local function stepWing(tag,dt)
  f.align.CFrame=CFrame.lookAt(ZERO,f.axis,Y)*CFrame.Angles(clamp(accel:Dot(f.axis)*-.0018,-.18,.18),0,bank)*f.offset
  r:ApplyImpulse((accel+Y*workspace.Gravity)*dt*r.AssemblyMass)
  if f.age>=f.check then
-  local moved=(f.last-p).Magnitude
-  if moved>.6 or delta.Magnitude<6 then f.responding=true end
-  if delta.Magnitude>10 and moved<.6 then
+  -- Measure progress against the same target so Jeep movement cannot fake a response.
+  local gain=(dest-f.last).Magnitude-delta.Magnitude
+  local tracking=delta.Magnitude<6 or gain>.6
+  if f.joined and delta.Magnitude<10 then tracking=true end
+  if tracking then
+   f.stalled=0
+   f.good=(f.good or 0)+1
+   if not f.responding and not f.land and f.good>=2 then
+    local painted=paintTag(tag.jeep,tag.seat,f.slot)
+    painted.flight=f
+    wings[f.slot]=painted
+    tag=painted
+    f.responding=true
+   end
+  else
+   f.good=0
    f.stalled=f.stalled+1
-  else f.stalled=0 end
+  end
   f.last,f.check=p,f.age+.4
-  if f.stalled>=5 then
-   retire(tag,6)
+  if f.stalled>=(f.responding and 5 or 2) or (not f.responding and f.age>=2) then
+   local now=os.clock()
+   if not f.land and now>=(s.nextWingLog or 0) then
+    s.nextWingLog=now+5
+    print("[Eclipse] "..tag.jeep.Name.." stalled, height change "..math.floor(p.Y-f.start.Y).." studs. Retrying empty helicopters.")
+   end
+   s.scanAt=0
+   retire(tag,3)
   end
  end
 end
