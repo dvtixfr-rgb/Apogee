@@ -227,7 +227,7 @@ local oldTaxi=playerGui:FindFirstChild("MetersRunning")
 if shared.ApogeeTaxi then shared.ApogeeTaxi()
 elseif oldTaxi and oldTaxi:GetAttribute("TaxiVersion") then oldTaxi:Destroy() end
 local gui=Instance.new("ScreenGui")
-gui:SetAttribute("TaxiVersion","2.0.0")
+gui:SetAttribute("TaxiVersion","2.0.1")
 gui.Name="MetersRunning"
 gui.ResetOnSpawn=false
 gui.DisplayOrder=7
@@ -681,69 +681,89 @@ local function parking(s,person)
  end
  return false
 end
--- Skyhook drives the tagged Jeep only. Approach below the rider, then
--- let physical contact carry them down without welding the character.
+-- Keep the same tagged driver seat until boarding is confirmed or cancelled.
 local function skyhook(s,dt)
- local r,h,p=s.root,s.hum,s.person
- if not h.Parent or not p.Parent or h.Health<=0 or h.SeatPart or not s.align.Parent
-  or s.seat.AssemblyRootPart~=r or r.Anchored or not r:IsDescendantOf(workspace)
-  or s.seat.Occupant then return stop() end
+ local r,h,p,seat=s.root,s.hum,s.person,s.seat
+ if not h.Parent or not p.Parent or h.Health<=0 or not s.align.Parent then return stop() end
+ if h.SeatPart==seat or seat.Occupant==h then
+  releaseView()
+  return stop("Skyhook | Driver seated.")
+ end
+ if h.SeatPart or seat.Occupant then return stop("Skyhook | Seat occupied.") end
+ if not seat:IsDescendantOf(s.jeep) or not r:IsDescendantOf(workspace)
+  or seat.AssemblyRootPart~=r or r.Anchored then return stop("Skyhook | Jeep unavailable.") end
  s.age=s.age+dt
- if s.age>18 then return stop("Skyhook timed out.") end
+ s.align.CFrame=s.initial:Lerp(s.level,ease(s.age/.18))
  local pos,v=r.Position,r.AssemblyLinearVelocity
  local pv=p.AssemblyLinearVelocity
+ local delta=p.Position-seat.Position
+ local lateral=flat(delta)
+ local grounded=h.FloorMaterial~=Enum.Material.Air
  local g=math.max(1,workspace.Gravity)
- local deck=pos+s.hood
- local gap=p.Position.Y-deck.Y-3
- local lateral=flat(p.Position-deck)
- local onDeck=workspace:Raycast(p.Position,-Y*3.85,s.include)
- if onDeck and pv.Y<8 and not s.caught then
-  s.caught=true
-  s.drift=flat(v)
-  refresh=0
- end
- if s.caught then
-  s.missing=onDeck and 0 or (s.missing+dt)
-  if s.missing>.2 or pv.Y>15 then return stop("Skyhook released.") end
- elseif h.FloorMaterial~=Enum.Material.Air then return stop("Already landed.") end
- local floor=workspace:Raycast(pos,-Y*1600,s.params)
- local clearance=floor and math.max(0,floor.Distance-s.height) or 1600
- local goal
- if s.caught then
-  s.drift=s.drift*math.exp(-2.5*dt)
-  if clearance<.45 and math.abs(v.Y)<6 then return stop("Skyhook landed.") end
-  goal=s.drift-Y*math.min(42,math.sqrt(180*clearance),clearance*5)
- else
-  local lead=clamp((pv.Y+math.sqrt(pv.Y*pv.Y+2*g*math.max(0,gap)))/g,0,.48)
-  local planar=lateral+flat(pv)*lead
-  if not s.below then
-   if gap>9 then s.below=true
-   else planar=planar-s.approach*18 end
+ local gap=delta.Y-2.5
+ local near=delta.Magnitude<8
+ local clear=near and not workspace:Raycast(seat.Position,delta,s.params)
+ local ready=clear and seat.CFrame.UpVector.Y>.85 and not seat.Disabled and
+  ((grounded and math.abs(delta.Y)<5 and (v-pv).Magnitude<28) or
+   (not grounded and lateral.Magnitude<3.6 and delta.Y>=-1 and delta.Y<6 and pv.Y<=6))
+ if ready and s.age>=s.nextSit then
+  s.nextSit=s.age+.18
+  if not occupied(s.jeep) then
+   seat:Sit(h)
+   if h.SeatPart==seat or seat.Occupant==h then
+    releaseView()
+    return stop("Skyhook | Driver seated.")
+   end
   end
-  local side=flat(pv)+unit(planar,ZERO)*math.min(235,planar.Magnitude*9,math.sqrt(1250*planar.Magnitude))
-  local reserve=math.min(25,lateral.Magnitude*1.6)
-  local height=gap-reserve
-  local lift=clamp(height*6+math.min(0,pv.Y)*.65,-250,145)
-  if not s.below then lift=-math.min(280,math.sqrt(1400*math.max(1,18-gap))) end
-  lift=math.max(lift,-math.sqrt(1250*clearance))
-  goal=side+Y*lift
  end
+ if seat:FindFirstChild("SeatWeld") and s.nextSit>s.age then return end
  s.scan=s.scan-dt
  if s.scan<=0 then
   s.scan=.08
-  if available()~=r then return stop("Skyhook unavailable.") end
-  local path=flat(goal)*.13+Y*math.max(0,goal.Y*.13)
-  if path.Magnitude>.5 and workspace:Blockcast(CFrame.new(pos),Vector3.new(6,3,6),path,s.params) then
-   return stop("Skyhook path blocked.")
+  if occupied(s.jeep) then return stop("Skyhook | Jeep occupied.") end
+  local moved=(pos-s.lastPos).Magnitude
+  s.lastPos=pos
+  s.stall=(moved<.65 and not clear) and s.stall+.08 or 0
+  local path=unit(lateral,s.forward)*math.min(lateral.Magnitude,10+flat(v).Magnitude*.19)
+  local blocked=not clear and path.Magnitude>1 and workspace:Blockcast(CFrame.new(pos),Vector3.new(6,3,6),path,s.params)
+  if clear then s.detour=nil
+  elseif (blocked or s.stall>.4) and (not s.detour or s.age>=s.detour) then
+   s.retries=s.retries+1
+   s.stall=0
+   local side=unit(lateral,s.forward):Cross(Y)
+   local rise=Y*24
+   local left=workspace:Blockcast(CFrame.new(pos),Vector3.new(6,3,6),-side*18,s.params)
+   local right=workspace:Blockcast(CFrame.new(pos),Vector3.new(6,3,6),side*18,s.params)
+   local ceiling=workspace:Blockcast(CFrame.new(pos),Vector3.new(6,3,6),rise,s.params)
+   local sign=left and 1 or right and -1 or (s.retries%2==0 and 1 or -1)
+   s.escape=side*sign*(ceiling and 74 or 32)+Y*(ceiling and 0 or 95)-unit(lateral,s.forward)*24
+   s.detour=s.age+.38
   end
  end
- s.align.CFrame=s.initial:Lerp(s.level,ease(s.age/.22))
- local accel=(goal-v)*(1-math.exp(-(s.caught and 14 or 20)*dt))/math.max(dt,.001)
- if s.caught then
-  accel=flat(accel)+Y*clamp(accel.Y,-g*.72,260)
- else
-  accel=unit(accel,ZERO)*math.min(1050,accel.Magnitude)
+ local floor=workspace:Raycast(pos,-Y*1600,s.params)
+ local clearance=floor and math.max(0,floor.Distance-s.height) or 1600
+ local lead=grounded and 0 or clamp((pv.Y+math.sqrt(pv.Y*pv.Y+2*g*math.max(0,gap)))/g,0,.38)
+ local planar=lateral+flat(pv)*lead
+ local height=gap-math.min(22,lateral.Magnitude*1.25)
+ if grounded then
+  -- Stop beside the player and retry seating without driving through them.
+  local approach=unit(lateral,s.approach)
+  planar=lateral-approach*5.7
+  if delta.Y< -8 and lateral.Magnitude<9 then planar=lateral-approach*12 end
+  height=p.Position.Y+.5-pos.Y
+  if delta.Y< -8 and lateral.Magnitude<9 then height=math.max(height,-2) end
+ elseif gap< -4 then
+  planar=lateral-s.approach*15
  end
+ local distance=planar.Magnitude
+ local side=flat(pv)+unit(planar,ZERO)*math.min(270,distance*8,math.sqrt(1050*distance))
+ local lift=clamp(height*6+(grounded and 0 or math.min(0,pv.Y)*.55),-280,165)
+ lift=clamp(lift,-math.sqrt(1250*clearance),165)
+ local goal=side+Y*lift
+ if s.detour and s.age<s.detour then goal=s.escape
+ elseif clear and grounded then goal=flat(pv)+Y*clamp(lift,-10,10) end
+ local accel=(goal-v)*((1-math.exp(-22*dt))/math.max(dt,.001))
+ accel=unit(accel,ZERO)*math.min(1250,accel.Magnitude)
  r:ApplyImpulse((accel+Y*g)*r.AssemblyMass*dt)
 end
 local function summon(valet,mode)
@@ -756,8 +776,9 @@ local function summon(valet,mode)
  local root,reason=available()
  if not root then return say(reason=="OCCUPIED" and "Jeep occupied." or "Tag a Jeep from its seat first.") end
  local range=(person.Position-root.Position).Magnitude
- if range<4 and not valet then return say("Step clear of the Jeep first.") end
- if range>MAX_RANGE and not garage then return say("Jeep out of range.") end
+ local rescue=mode=="sky" or (mode=="express" and hum.FloorMaterial==Enum.Material.Air)
+ if range<4 and not valet and not rescue then return say("Step clear of the Jeep first.") end
+ if range>MAX_RANGE and not garage and not rescue then return say("Jeep out of range.") end
  local params=RaycastParams.new()
  params.FilterType=Enum.RaycastFilterType.Exclude
  params.FilterDescendantsInstances={jeep,ch}
@@ -765,31 +786,17 @@ local function summon(valet,mode)
  local s={root=root,seat=seat,jeep=jeep,params=params,height=RIDE_HEIGHT,
   forward=unit(flat(seat.CFrame.LookVector),-Vector3.zAxis),recall=true,person=person,
   hum=hum,retries=0,dodges=0,dir=1,offset=seat.CFrame.Rotation:ToObjectSpace(root.CFrame.Rotation)}
- if mode=="express" and hum.FloorMaterial==Enum.Material.Air then
-  local below=workspace:Raycast(person.Position,-Y*11,params)
-  if not below then
-   s.sky=true
-   s.age,s.scan,s.missing=0,0,0
-   s.initial=root.CFrame.Rotation
-   s.level=CFrame.lookAt(ZERO,s.forward,Y)*s.offset
-   s.approach=unit(flat(person.Position-root.Position),s.forward)
-   s.include=RaycastParams.new()
-   s.include.FilterType=Enum.RaycastFilterType.Include
-   s.include.FilterDescendantsInstances={jeep}
-   s.include.RespectCanCollide=true
-   local hood=seat.Position+seat.CFrame.LookVector*3
-   local surface=workspace:Raycast(hood+Y*8,-Y*16,s.include)
-   local point=surface and surface.Position or hood+Y
-   s.hood=s.level:VectorToWorldSpace(root.CFrame:VectorToObjectSpace(point-root.Position))
-   s.below=person.Position.Y-root.Position.Y-s.hood.Y>3
-   if not s.below and flat(person.Position-root.Position).Magnitude<10 then
-    return say("Skyhook needs side clearance.")
-   end
-   idleTime,disarmed,refresh,feedback=0,false,0,nil
-   releaseGarage()
-   engage(s)
-   return say("SKYHOOK  |  C cancel",1.4)
-  end
+ if rescue then
+  s.sky=true
+  s.age,s.scan,s.nextSit,s.stall=0,0,0,0
+  s.lastPos=root.Position
+  s.initial=root.CFrame.Rotation
+  s.level=CFrame.lookAt(ZERO,s.forward,Y)*s.offset
+  s.approach=unit(flat(person.Position-root.Position),s.forward)
+  idleTime,disarmed,refresh,feedback=0,false,0,nil
+  releaseGarage()
+  engage(s)
+  return say("SKYHOOK  |  C cancel",1.4)
  end
  s.follow=mode=="follow"
  s.reposition=not valet and range<24 and not s.follow
@@ -1313,7 +1320,7 @@ local function updateLink(dt)
  if root then
   local distance=(person.Position-root.Position).Magnitude
   if ride and ride.rc then note=ride.burn and "RC BOOST" or ride.hover and "RC HOVER" or view and "RC CAM" or "RC"
-  elseif ride and ride.sky then note=ride.caught and "DESCENT" or "SKYHOOK"
+  elseif ride and ride.sky then note=ride.nextSit>ride.age and "BOARDING" or ride.detour and ride.detour>ride.age and "REROUTING" or "SKYHOOK"
   elseif ride and ride.recall then
    local mode=ride.valet and "VALET" or ride.follow and "FOLLOW" or ride.emergencyCall and "EXPRESS" or "RECALL"
    if ride.responding then note=mode.." / MOVING"
@@ -1328,9 +1335,9 @@ local function updateLink(dt)
  badge.Text="JEEP  "..note
  badge.Visible=true
 end
-local pressed,pending
+local pressed,pending,airTap
 local function clearGesture()
- pressed,pending=nil,nil
+ pressed,pending,airTap=nil,nil,nil
 end
 local function tickGesture(now)
  if pressed and now-pressed>=.38 then
@@ -1348,9 +1355,13 @@ local function callDown(now)
   clearGesture()
   if ride.recall then stop("Pickup cancelled.") end
  elseif pending and now<=pending then
+  local mode=airTap and "sky" or "express"
   clearGesture()
-  summon(false,"express")
+  summon(false,mode)
  else
+  local ch=player.Character
+  local h=ch and ch:FindFirstChildOfClass("Humanoid")
+  airTap=h and h.FloorMaterial==Enum.Material.Air
   pending=nil
   pressed=now
  end
@@ -1480,6 +1491,7 @@ bind(Run.PreSimulation,function(dt)
 end)
 local function reset() releaseView() idleTime=0 clearGesture() clearManual() stop() end
 bind(Input.WindowFocusReleased,function()
+ if ride and ride.sky then releaseView() clearGesture() clearManual() return end
  reset()
 end)
 bind(player.CharacterRemoving,function()
@@ -1508,4 +1520,4 @@ shared.ApogeeTaxi=shutdown
 bind(gui.Destroying,shutdown)
 bind(Players.PlayerRemoving,function(p) if p==player then shutdown() end end)
 if typeof(script)=='Instance' then bind(script.Destroying,shutdown) end
-print("[Taxi 2.0.0] Skyhook ready. Double-tap C in the air.")
+print("[Taxi 2.0.1] Skyhook ready. Double-tap C in the air.")
