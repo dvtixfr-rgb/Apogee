@@ -1,4 +1,5 @@
--- Eclipse master loader. Each module keeps its own update channel.
+-- [Eclipse off] -- Eclipse master loader. Each module keeps its own update channel.
+-- Taxi and standalone Missile Mode
 local function start(name, url)
     local ok, err = pcall(function()
         local source = game:HttpGet(url)
@@ -8,9 +9,11 @@ local function start(name, url)
         entry()
     end)
     if ok then
-        print("[Eclipse] " .. name .. " loaded")
+-- [Eclipse off]         print("[Eclipse] " .. name .. " loaded")
+        print("[Master] " .. name .. " loaded")
     else
-        warn("[Eclipse] " .. name .. " failed: " .. tostring(err))
+-- [Eclipse off]         warn("[Eclipse] " .. name .. " failed: " .. tostring(err))
+        warn("[Master] " .. name .. " failed: " .. tostring(err))
     end
 end
 
