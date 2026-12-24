@@ -12,9 +12,9 @@ local function start(name, url)
     end)
     if shared.ApogeeRequest ~= ticket then return end
     if ok then
-        print("[Master 2.1.0] " .. name .. " loaded")
+        print("[Master 2.2.0] " .. name .. " loaded")
     else
-        warn("[Master 2.1.0] " .. name .. " failed: " .. tostring(err))
+        warn("[Master 2.2.0] " .. name .. " failed: " .. tostring(err))
     end
 end
 
